@@ -1,5 +1,11 @@
 "use strict";
 
+import {
+  createBadge, createButton, createEmpty, createIcon, createInput,
+  createProgress, createSelect, createTabs, createTag, createTimeline,
+  initTooltip, toast,
+} from "/vendor/richuff-ui/vanilla/index.js";
+
 /* ══════════════════════════ 工具 ══════════════════════════ */
 
 const $ = (id) => document.getElementById(id);
@@ -41,30 +47,126 @@ function isDirect(proxy) {
   return !proxy || proxy === "DIRECT" || proxy === "REJECT";
 }
 
-function toast(msg) {
-  const el = $("toast");
-  el.textContent = msg;
-  el.classList.add("is-shown");
-  clearTimeout(toast._t);
-  toast._t = setTimeout(() => el.classList.remove("is-shown"), 2000);
-}
-
 /* ══════════════════════════ 状态 ══════════════════════════ */
+
+const TABS = ["chain", "procs", "hosts", "routes", "records"];
 
 const state = {
   tab: "chain",
-  filter: "all",          // 链路页的分段筛选
+  filter: "all",
   data: null,
   records: [],
   day: "",
   loading: false,
   sortProcs: "total",
   sortHosts: "total",
-  // 全局筛选
   q: "",
   exit: "",
   rule: "",
 };
+
+/* 组件实例集中管理，方便轮询时更新而不重建 */
+const ui = {};
+
+/* ══════════════════════════ 骨架：顶栏 / 标签 / 筛选 ══════════════════════════ */
+
+function buildTopbar() {
+  const host = $("topbar-meta");
+
+  ui.status = createBadge({ label: "连接中", variant: "neutral", dotStatus: "muted" });
+  ui.node = createBadge({ label: "—", variant: "brand" });
+  ui.version = createBadge({ label: "—", variant: "neutral" });
+  ui.poll = createBadge({ label: "—", variant: "neutral" });
+
+  const nodeWrap = document.createElement("span");
+  nodeWrap.className = "badge-with-icon";
+  nodeWrap.appendChild(createIcon("route", { size: 12 }));
+  nodeWrap.appendChild(ui.node.el);
+
+  const verWrap = document.createElement("span");
+  verWrap.className = "badge-with-icon";
+  verWrap.appendChild(createIcon("cpu", { size: 12 }));
+  verWrap.appendChild(ui.version.el);
+
+  host.append(ui.status.el, nodeWrap, verWrap, ui.poll.el);
+}
+
+function buildTabs() {
+  ui.tabs = createTabs({
+    items: [
+      { value: "chain", label: "转发链路", icon: "network" },
+      { value: "procs", label: "进程", icon: "cpu" },
+      { value: "hosts", label: "域名", icon: "link" },
+      { value: "routes", label: "规则", icon: "route" },
+      { value: "records", label: "台账", icon: "table" },
+    ],
+    value: state.tab,
+    onChange: (v) => activateTab(v, true),
+  });
+  $("tabs-host").appendChild(ui.tabs.el);
+}
+
+function buildFilters() {
+  const host = $("filters-host");
+
+  ui.search = createInput({
+    value: state.q,
+    placeholder: "搜索进程 / 域名 / 出口 / 规则…",
+    className: "filter-search",
+    onInput: (v) => {
+      state.q = v.trim();
+      syncFilterControls();
+      syncUrl();
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(refresh, 240);
+    },
+  });
+  ui.search.el.setAttribute("spellcheck", "false");
+  ui.search.el.setAttribute("autocomplete", "off");
+
+  const searchWrap = document.createElement("div");
+  searchWrap.className = "search-field";
+  searchWrap.appendChild(createIcon("search", { size: 14, className: "search-icon" }));
+  searchWrap.appendChild(ui.search.el);
+
+  ui.exit = createSelect({
+    options: [
+      { value: "", label: "全部出口" },
+      { value: "proxied", label: "仅已代理" },
+      { value: "direct", label: "仅直连" },
+    ],
+    value: state.exit,
+    placeholder: "全部出口",
+    className: "filter-select",
+    onChange: (v) => { state.exit = v; syncFilterControls(); syncUrl(); refresh(); },
+  });
+
+  ui.rule = createSelect({
+    options: [{ value: "", label: "全部规则" }],
+    value: state.rule,
+    placeholder: "全部规则",
+    className: "filter-select",
+    onChange: (v) => { state.rule = v; syncFilterControls(); syncUrl(); refresh(); },
+  });
+
+  ui.day = createSelect({
+    options: [{ value: "", label: "今天" }],
+    value: state.day,
+    placeholder: "今天",
+    className: "filter-select",
+    onChange: (v) => { state.day = v; syncUrl(); refresh(); },
+  });
+
+  ui.reset = createButton({
+    label: "重置",
+    variant: "ghost",
+    size: "sm",
+    icon: "rotate-ccw",
+    onClick: resetFilters,
+  });
+
+  host.append(searchWrap, ui.exit.el, ui.rule.el, ui.day.el, ui.reset.el);
+}
 
 /* ══════════════════════════ 筛选 ══════════════════════════ */
 
@@ -97,7 +199,10 @@ function readUrl() {
   state.exit = p.get("exit") || "";
   state.rule = p.get("rule") || "";
   state.day = p.get("day") || "";
-  $("f-q").value = state.q;
+  if (ui.search) ui.search.setValue(state.q);
+  if (ui.exit) ui.exit.setValue(state.exit);
+  if (ui.rule) ui.rule.setValue(state.rule);
+  if (ui.day) ui.day.setValue(state.day);
   return TABS.includes(tab) ? tab : "chain";
 }
 
@@ -106,9 +211,9 @@ function hasFilter() {
 }
 
 function syncFilterControls() {
-  $("f-exit").classList.toggle("is-set", !!state.exit);
-  $("f-rule").classList.toggle("is-set", !!state.rule);
-  $("f-q-clear").hidden = !state.q;
+  ui.search.el.classList.toggle("is-set", !!state.q);
+  ui.exit.el.classList.toggle("is-set", !!state.exit);
+  ui.rule.el.classList.toggle("is-set", !!state.rule);
 }
 
 function renderFilterNote(d) {
@@ -131,51 +236,44 @@ function renderFilterNote(d) {
   `;
 }
 
-/* 下拉选项：只重建一次内容，避免每次轮询都把用户展开的菜单关掉 */
-function fillSelect(el, items, current, placeholder) {
-  const sig = JSON.stringify(items);
-  if (el._sig !== sig) {
-    el._sig = sig;
-    el.innerHTML = `<option value="">${esc(placeholder)}</option>` +
-      items.map((it) => `<option value="${esc(it.value)}">${esc(it.label)}</option>`).join("");
+/* 选项只在内容变化时重建，否则每次轮询都会把用户展开的下拉关掉 */
+function fillSelect(sel, items, current, placeholder) {
+  const sig = JSON.stringify(items) + "|" + placeholder;
+  if (sel._sig !== sig) {
+    sel._sig = sig;
+    sel.setOptions([{ value: "", label: placeholder }, ...items]);
   }
-  if (el.value !== (current || "")) el.value = current || "";
+  if (sel.getValue() !== (current || "")) sel.setValue(current || "");
 }
 
 function renderFilterOptions(d) {
-  // 规则类型
   const rules = (d.ruleTypes || []).map((r) => ({
     value: r.rule,
     label: `${r.rule} · ${r.n}`,
   }));
-  fillSelect($("f-rule"), rules, state.rule, "全部规则");
+  fillSelect(ui.rule, rules, state.rule, "全部规则");
 
-  // 日期
   const days = (d.days || []).map((x) => ({
     value: x.day,
     label: `${x.day} · ${fmtBytes((x.up || 0) + (x.down || 0))}`,
   }));
-  const dayEl = $("f-day");
-  fillSelect(dayEl, days, state.day || d.day, "今天");
-  // "今天"这一项显示实际日期，避免用户以为是相对值
-  if (dayEl.options.length && dayEl.options[0].value === "") {
-    dayEl.options[0].textContent = `今天（${d.day}）`;
-  }
+  // 第一项永远是「今天」并显示实际日期，避免用户以为是相对值
+  fillSelect(ui.day, days, state.day || d.day, `今天（${d.day}）`);
 }
 
 /* ══════════════════════════ 渲染：状态栏 ══════════════════════════ */
 
 function renderStatus(d) {
   const s = d.status;
-  const pill = $("pill-status");
-  pill.classList.toggle("is-online", !!s.online);
-  pill.classList.toggle("is-offline", !s.online);
-  $("status-text").textContent = s.online ? "采集正常" : (s.error ? "内核断开" : "连接中");
-  pill.title = s.error || (s.lastPoll ? "上次采集 " + new Date(s.lastPoll).toLocaleTimeString() : "");
+  ui.status.el.className = `rui-badge rui-badge--${s.online ? "success" : s.error ? "danger" : "neutral"}`;
+  ui.status.el.querySelector(".rui-status-dot").className =
+    `rui-status-dot rui-status-dot--${s.online ? "live" : s.error ? "err" : "warn"}`;
+  ui.status.setLabel(s.online ? "采集正常" : (s.error ? "内核断开" : "连接中"));
+  ui.status.el.title = s.error || (s.lastPoll ? "上次采集 " + new Date(s.lastPoll).toLocaleTimeString() : "");
 
-  $("node-text").textContent = s.node || "—";
-  $("version-pill").textContent = s.version ? "mihomo " + s.version : "—";
-  $("poll-pill").textContent = "×" + (s.pollCount || 0);
+  ui.node.setLabel(s.node || "—");
+  ui.version.setLabel(s.version ? "mihomo " + s.version : "—");
+  ui.poll.setLabel("×" + (s.pollCount || 0));
 }
 
 /* ══════════════════════════ 渲染：KPI ══════════════════════════ */
@@ -198,25 +296,28 @@ function renderKpi(d) {
 
   // 采集覆盖率：比的是「本次运行以来」两边的增量，观测窗口一致才有意义
   const kernelDay = (k.kernelDayUp || 0) + (k.kernelDayDown || 0);
-  const ledger = total;
   const gap = k.gapTotal || 0;
   const sessLedger = (k.sessionUp || 0) + (k.sessionDown || 0);
   const sessKernel = (k.sessionKernelUp || 0) + (k.sessionKernelDown || 0);
 
   $("k-daytotal").textContent = fmtBytes(kernelDay);
-  $("k-ledger").textContent = fmtBytes(ledger);
+  $("k-ledger").textContent = fmtBytes(total);
   $("k-gap").textContent = fmtBytes(gap);
   $("k-sess").textContent = fmtBytes(sessKernel);
   $("k-sess-ledger").textContent = fmtBytes(sessLedger);
 
   const cover = k.coverage == null ? 1 : k.coverage;
   const pct = Math.max(0, Math.min(100, cover * 100));
-  const fill = $("cover-fill");
-  fill.style.width = pct.toFixed(1) + "%";
-  fill.dataset.level = pct >= 95 ? "good" : pct >= 80 ? "warn" : "bad";
-  $("k-gap").dataset.level = pct >= 95 ? "good" : pct >= 80 ? "warn" : "bad";
-  $("cover-pct").textContent = pct.toFixed(1) + "%";
-  $("cover-pct").dataset.level = fill.dataset.level;
+  const level = pct >= 95 ? "good" : pct >= 80 ? "warn" : "bad";
+  ui.cover.setPercent(pct);
+  ui.cover.el.className = `rui-progress cover-progress rui-progress--${
+    level === "good" ? "success" : level === "warn" ? "warning" : "danger"}`;
+  ui.coverLabel.className = `cover-pct is-${level}`;
+  ui.coverLabel.textContent = pct.toFixed(1) + "%";
+  $("k-gap").dataset.level = level;
+
+  $("cover-note").textContent =
+    `2 秒轮询看不到秒级短连接，差额即「未归因」。今日内核累计 ${fmtBytes(kernelDay)}。`;
   $("cover-note").title =
     `本次运行：内核跑 ${fmtBytes(sessKernel)}，台账记到 ${fmtBytes(sessLedger)}，` +
     `差额 ${fmtBytes(gap)} 来自轮询间隔内建立又关闭的短连接。\n` +
@@ -242,8 +343,8 @@ function renderSpark(points) {
 
   const empty = (text) => {
     svg.innerHTML =
-      `<line x1="0" y1="${H - 1}" x2="${W}" y2="${H - 1}" stroke="#e8edf2" stroke-width="1"/>` +
-      `<text x="${W / 2}" y="${H / 2}" fill="#94a3af" font-size="10" text-anchor="middle" font-family="ui-monospace,monospace">${text}</text>`;
+      `<line x1="0" y1="${H - 1}" x2="${W}" y2="${H - 1}" stroke="#e2e8f0" stroke-width="1"/>` +
+      `<text x="${W / 2}" y="${H / 2}" fill="#94a3b8" font-size="10" text-anchor="middle" font-family="ui-monospace,monospace">${text}</text>`;
   };
 
   if (!map.size) {
@@ -284,27 +385,18 @@ function renderSpark(points) {
   svg.innerHTML = `
     <defs>
       <linearGradient id="sparkFill" x1="0" y1="0" x2="0" y2="1">
-        <stop offset="0%" stop-color="#2f7fd1" stop-opacity="0.22"/>
-        <stop offset="100%" stop-color="#2f7fd1" stop-opacity="0"/>
+        <stop offset="0%" stop-color="#4f46e5" stop-opacity="0.20"/>
+        <stop offset="100%" stop-color="#4f46e5" stop-opacity="0"/>
       </linearGradient>
     </defs>
-    <line x1="0" y1="${H - 1}" x2="${W}" y2="${H - 1}" stroke="#e8edf2" stroke-width="1"/>
+    <line x1="0" y1="${H - 1}" x2="${W}" y2="${H - 1}" stroke="#e2e8f0" stroke-width="1"/>
     <path d="${area}" fill="url(#sparkFill)"/>
-    <path d="${line}" fill="none" stroke="#2f7fd1" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"/>
-    <text x="0" y="9" fill="#94a3af" font-size="8.5" font-family="ui-monospace,monospace">${fmtBytes(max)}</text>
+    <path d="${line}" fill="none" stroke="#4f46e5" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"/>
+    <text x="0" y="9" fill="#94a3b8" font-size="8.5" font-family="ui-monospace,monospace">${fmtBytes(max)}</text>
   `;
 }
 
 /* ══════════════════════════ 渲染：链路 ══════════════════════════ */
-
-const EMPTY_CHAIN = `
-  <div class="empty">
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4">
-      <path d="M3 12h4l2-5 3 10 2.5-6 2 3h4.5" stroke-linecap="round" stroke-linejoin="round"/>
-    </svg>
-    <div class="empty-title">暂无活跃连接</div>
-    <div class="empty-hint">有程序发起网络请求时，这里会实时显示 进程 → 域名 → 出口 的完整转发链路。</div>
-  </div>`;
 
 /* 同一 进程+域名+出口 的多条连接合并成一行，否则一个 git fetch 会刷满整屏 */
 function groupChain(rows) {
@@ -340,6 +432,11 @@ function matchChain(c) {
   return true;
 }
 
+function showEmpty(host, description, icon) {
+  host.innerHTML = "";
+  host.appendChild(createEmpty({ description, icon }).el);
+}
+
 function renderChain(d) {
   const list = $("chain-list");
   let rows = (d.active || []).filter(matchChain);
@@ -348,9 +445,10 @@ function renderChain(d) {
   if (state.filter === "direct") rows = rows.filter((c) => isDirect(c.proxy));
 
   if (!rows.length) {
-    list.innerHTML = hasFilter()
-      ? `<div class="empty"><div class="empty-title">没有匹配的活跃连接</div><div class="empty-hint">当前筛选条件下没有正在进行的连接。历史流量可以在「台账」里查。</div></div>`
-      : EMPTY_CHAIN;
+    showEmpty(list,
+      hasFilter() ? "当前筛选条件下没有正在进行的连接，历史流量可在「台账」里查。"
+        : "有程序发起网络请求时，这里会实时显示 进程 → 域名 → 出口 的完整转发链路。",
+      hasFilter() ? "search" : "network");
     return;
   }
 
@@ -363,26 +461,51 @@ function renderChain(d) {
     const row = document.createElement("div");
     row.className = "chain-row";
 
-    const ruleLabel = g.rulePayload ? `${g.rule}/${g.rulePayload}` : g.rule;
-    const weight = ((g.up + g.down) / maxTotal) * 100;
+    const flow = document.createElement("div");
+    flow.className = "chain-flow";
 
-    row.innerHTML = `
-      <div class="chain-flow">
-        <span class="node-chip node-proc" title="${esc(g.proc)}">${esc(g.proc)}</span>
-        <span class="flow-arrow">›</span>
-        <span class="node-chip node-host" title="${esc(g.host)}">${esc(g.host)}</span>
-        <span class="flow-arrow">›</span>
-        <span class="node-chip node-proxy ${direct ? "is-direct" : "is-proxied"}" title="出口：${esc(g.proxy)}">${esc(direct ? "直连" : g.proxy)}</span>
-        <span class="chain-rule" title="${esc(ruleLabel)}">${esc(ruleLabel)}</span>
-        <span class="chain-weight" style="width:${weight.toFixed(1)}%" aria-hidden="true"></span>
-      </div>
-      <div class="chain-metrics">
-        <span class="metric-v is-down">${fmtBytes(g.down)}</span>
-        <span class="metric-v is-up">${fmtBytes(g.up)}</span>
-        <span class="metric-v is-count">${g.count}</span>
-        <span class="metric-v is-dim">${fmtDur(g.dur)}</span>
-      </div>
+    const procTag = createTag({ label: g.proc, variant: "neutral", className: "node-chip node-proc" }).el;
+    procTag.title = g.proc;
+    const hostTag = createTag({ label: g.host, variant: "neutral", className: "node-chip node-host" }).el;
+    hostTag.title = g.host;
+    const proxyTag = createTag({
+      label: direct ? "直连" : g.proxy,
+      variant: direct ? "neutral" : "brand",
+      className: `node-chip node-proxy ${direct ? "is-direct" : "is-proxied"}`,
+    }).el;
+    proxyTag.title = "出口：" + g.proxy;
+
+    const arrow = (t) => {
+      const s = document.createElement("span");
+      s.className = "flow-arrow";
+      s.textContent = t;
+      return s;
+    };
+
+    const ruleLabel = g.rulePayload ? `${g.rule}/${g.rulePayload}` : g.rule;
+    const ruleEl = document.createElement("span");
+    ruleEl.className = "chain-rule";
+    ruleEl.textContent = ruleLabel || "";
+    ruleEl.title = ruleLabel || "";
+
+    const weight = ((g.up + g.down) / maxTotal) * 100;
+    const bar = document.createElement("span");
+    bar.className = "chain-weight";
+    bar.style.width = weight.toFixed(1) + "%";
+    bar.setAttribute("aria-hidden", "true");
+
+    flow.append(procTag, arrow("›"), hostTag, arrow("›"), proxyTag, ruleEl, bar);
+
+    const metrics = document.createElement("div");
+    metrics.className = "chain-metrics";
+    metrics.innerHTML = `
+      <span class="metric-v is-down">${fmtBytes(g.down)}</span>
+      <span class="metric-v is-up">${fmtBytes(g.up)}</span>
+      <span class="metric-v is-count">${g.count}</span>
+      <span class="metric-v is-dim">${fmtDur(g.dur)}</span>
     `;
+
+    row.append(flow, metrics);
     frag.appendChild(row);
   }
 
@@ -392,9 +515,9 @@ function renderChain(d) {
 
 /* ══════════════════════════ 渲染：表格 ══════════════════════════ */
 
-function barCell(value, max) {
+function progressCell(value, max) {
   const pct = max > 0 ? Math.min(100, (value / max) * 100) : 0;
-  return `<div class="bar-track"><div class="bar-fill" style="width:${pct.toFixed(1)}%"></div></div>`;
+  return createProgress({ percent: pct, showText: false, className: "bar-mini" }).el;
 }
 
 function sortRows(rows, mode) {
@@ -405,154 +528,184 @@ function sortRows(rows, mode) {
   });
 }
 
-function emptyTable(container, title, hint) {
-  container.innerHTML = "";
-  const wrap = container.parentElement;
-  wrap.innerHTML = `<div class="empty"><div class="empty-title">${esc(title)}</div>${
-    hint ? `<div class="empty-hint">${esc(hint)}</div>` : ""
-  }</div>`;
+/**
+ * 用 richuff-ui 的表格样式渲染，但单元格可以是任意 DOM（标签、进度条），
+ * 这是 createTable 的纯文本单元格做不到的部分。
+ */
+function renderTable(host, { columns, rows, compact = false }) {
+  host.innerHTML = "";
+  const table = document.createElement("table");
+  table.className = "rui-table" + (compact ? " is-compact" : "");
+
+  const thead = document.createElement("thead");
+  const htr = document.createElement("tr");
+  for (const col of columns) {
+    const th = document.createElement("th");
+    th.textContent = col.title;
+    if (col.align === "right") th.className = "is-num";
+    if (col.width) th.style.width = col.width;
+    htr.appendChild(th);
+  }
+  thead.appendChild(htr);
+  table.appendChild(thead);
+
+  const tbody = document.createElement("tbody");
+  for (const row of rows) {
+    const tr = document.createElement("tr");
+    if (row.__click) {
+      tr.className = "is-clickable";
+      tr.dataset[row.__click.key] = row.__click.value;
+      tr.title = row.__click.title;
+    }
+    for (const col of columns) {
+      const td = document.createElement("td");
+      if (col.align === "right") td.className = "is-num";
+      const content = col.render(row);
+      if (content instanceof Node) td.appendChild(content);
+      else td.innerHTML = content == null ? "—" : String(content);
+      tr.appendChild(td);
+    }
+    tbody.appendChild(tr);
+  }
+  table.appendChild(tbody);
+
+  // 台账列多，窄屏下让表格自己横向滚动，而不是把列压成竖排文字
+  const wrap = document.createElement("div");
+  wrap.className = "table-scroll";
+  wrap.appendChild(table);
+  host.appendChild(wrap);
+}
+
+function emptyTable(host, description, icon = "inbox") {
+  showEmpty(host, description, icon);
 }
 
 function renderProcs(d) {
-  const table = $("table-procs");
+  const host = $("table-procs");
   const rows = sortRows(d.procs || [], state.sortProcs);
 
   if (!rows.length) {
-    return emptyTable(table, hasFilter() ? "没有匹配的进程" : "今日还没有记录",
-      hasFilter() ? "当前筛选条件下没有流量。" : "采集到流量后会自动出现在这里。");
+    return emptyTable(host, hasFilter() ? "当前筛选条件下没有流量。" : "采集到流量后会自动出现在这里。");
   }
 
   const max = Math.max(...rows.map((r) => (r.up || 0) + (r.down || 0)), 1);
 
-  table.innerHTML = `
-    <thead><tr>
-      <th>进程</th>
-      <th class="num">下行</th>
-      <th class="num">上行</th>
-      <th class="num">域名数</th>
-      <th class="num">连接</th>
-      <th>占比</th>
-    </tr></thead>
-    <tbody>${rows.map((r) => {
-      const total = (r.up || 0) + (r.down || 0);
-      return `<tr class="is-clickable" data-proc="${esc(r.proc)}" title="点击按 ${esc(r.proc)} 筛选">
-        <td class="name">${esc(r.proc)}</td>
-        <td class="num" style="color:var(--down-hue)">${fmtBytes(r.down)}</td>
-        <td class="num" style="color:var(--up-hue)">${fmtBytes(r.up)}</td>
-        <td class="num">${r.hosts || 0}</td>
-        <td class="num">${r.hits || 0}</td>
-        <td class="bar-cell">${barCell(total, max)}</td>
-      </tr>`;
-    }).join("")}</tbody>
-  `;
+  renderTable(host, {
+    columns: [
+      { title: "进程", render: (r) => `<span class="cell-name">${esc(r.proc)}</span>` },
+      { title: "下行", align: "right", render: (r) => `<span class="num-down">${fmtBytes(r.down)}</span>` },
+      { title: "上行", align: "right", render: (r) => `<span class="num-up">${fmtBytes(r.up)}</span>` },
+      { title: "域名数", align: "right", render: (r) => r.hosts || 0 },
+      { title: "连接", align: "right", render: (r) => r.hits || 0 },
+      { title: "占比", render: (r) => progressCell((r.up || 0) + (r.down || 0), max) },
+    ],
+    rows: rows.map((r) => ({
+      ...r,
+      __click: { key: "proc", value: r.proc, title: `点击按 ${r.proc} 筛选` },
+    })),
+  });
 }
 
 function renderHosts(d) {
-  const table = $("table-hosts");
+  const host = $("table-hosts");
   const rows = sortRows(d.hosts || [], state.sortHosts);
 
   if (!rows.length) {
-    return emptyTable(table, hasFilter() ? "没有匹配的域名" : "今日还没有记录",
-      hasFilter() ? "当前筛选条件下没有流量。" : "");
+    return emptyTable(host, hasFilter() ? "当前筛选条件下没有流量。" : "还没有采集到域名记录。");
   }
 
   const max = Math.max(...rows.map((r) => (r.up || 0) + (r.down || 0)), 1);
 
-  table.innerHTML = `
-    <thead><tr>
-      <th>域名</th>
-      <th class="num">下行</th>
-      <th class="num">上行</th>
-      <th class="num">进程数</th>
-      <th class="num">连接</th>
-      <th>占比</th>
-    </tr></thead>
-    <tbody>${rows.map((r) => {
-      const total = (r.up || 0) + (r.down || 0);
-      return `<tr class="is-clickable" data-host="${esc(r.host)}" title="点击按 ${esc(r.host)} 筛选">
-        <td class="name">${esc(r.host)}</td>
-        <td class="num" style="color:var(--down-hue)">${fmtBytes(r.down)}</td>
-        <td class="num" style="color:var(--up-hue)">${fmtBytes(r.up)}</td>
-        <td class="num">${r.procs || 0}</td>
-        <td class="num">${r.hits || 0}</td>
-        <td class="bar-cell">${barCell(total, max)}</td>
-      </tr>`;
-    }).join("")}</tbody>
-  `;
+  renderTable(host, {
+    columns: [
+      { title: "域名", render: (r) => `<span class="cell-name">${esc(r.host)}</span>` },
+      { title: "下行", align: "right", render: (r) => `<span class="num-down">${fmtBytes(r.down)}</span>` },
+      { title: "上行", align: "right", render: (r) => `<span class="num-up">${fmtBytes(r.up)}</span>` },
+      { title: "进程数", align: "right", render: (r) => r.procs || 0 },
+      { title: "连接", align: "right", render: (r) => r.hits || 0 },
+      { title: "占比", render: (r) => progressCell((r.up || 0) + (r.down || 0), max) },
+    ],
+    rows: rows.map((r) => ({
+      ...r,
+      __click: { key: "host", value: r.host, title: `点击按 ${r.host} 筛选` },
+    })),
+  });
 }
 
 function renderRoutes(d) {
-  const table = $("table-routes");
+  const host = $("table-routes");
   const rows = d.routes || [];
 
   if (!rows.length) {
-    return emptyTable(table, hasFilter() ? "没有匹配的规则" : "今日还没有记录",
-      hasFilter() ? "当前筛选条件下没有流量。" : "");
+    return emptyTable(host, hasFilter() ? "当前筛选条件下没有流量。" : "还没有命中任何分流规则。");
   }
 
-  table.innerHTML = `
-    <thead><tr>
-      <th>规则</th>
-      <th>匹配内容</th>
-      <th>出口</th>
-      <th class="num">下行</th>
-      <th class="num">上行</th>
-      <th class="num">连接</th>
-    </tr></thead>
-    <tbody>${rows.map((r) => {
-      const direct = isDirect(r.proxy);
-      return `<tr>
-        <td><button class="tag" data-rule="${esc(r.rule || "Match")}" title="只看 ${esc(r.rule || "Match")} 规则">${esc(r.rule || "Match")}</button></td>
-        <td class="name">${esc(r.rule_payload || "—")}</td>
-        <td><span class="tag ${direct ? "is-direct" : "is-proxied"}">${esc(direct ? "直连" : r.proxy)}</span></td>
-        <td class="num" style="color:var(--down-hue)">${fmtBytes(r.down)}</td>
-        <td class="num" style="color:var(--up-hue)">${fmtBytes(r.up)}</td>
-        <td class="num">${r.hits || 0}</td>
-      </tr>`;
-    }).join("")}</tbody>
-  `;
+  renderTable(host, {
+    columns: [
+      {
+        title: "规则",
+        render: (r) => {
+          const tag = createTag({ label: r.rule || "Match", variant: "brand", className: "is-clickable" }).el;
+          tag.dataset.rule = r.rule || "Match";
+          tag.title = `只看 ${r.rule || "Match"} 规则`;
+          return tag;
+        },
+      },
+      { title: "匹配内容", render: (r) => `<span class="cell-mono">${esc(r.rule_payload || "—")}</span>` },
+      {
+        title: "出口",
+        render: (r) => createTag({
+          label: isDirect(r.proxy) ? "直连" : r.proxy,
+          variant: isDirect(r.proxy) ? "neutral" : "success",
+        }).el,
+      },
+      { title: "下行", align: "right", render: (r) => `<span class="num-down">${fmtBytes(r.down)}</span>` },
+      { title: "上行", align: "right", render: (r) => `<span class="num-up">${fmtBytes(r.up)}</span>` },
+      { title: "连接", align: "right", render: (r) => r.hits || 0 },
+    ],
+    rows,
+  });
 }
 
 function renderRecords() {
-  const table = $("table-records");
+  const host = $("table-records");
   const rows = state.records;
 
   if (!rows.length) {
-    return emptyTable(table, "没有匹配的记录", "试试换个日期，或者清空搜索与筛选条件。");
+    return emptyTable(host, "没有匹配的记录，试试换个日期，或者清空搜索与筛选条件。", "search");
   }
 
-  table.innerHTML = `
-    <thead><tr>
-      <th>日期</th>
-      <th>进程</th>
-      <th>域名</th>
-      <th>出口</th>
-      <th>规则</th>
-      <th class="num">下行</th>
-      <th class="num">上行</th>
-      <th class="num">次数</th>
-      <th class="num">最后活动</th>
-    </tr></thead>
-    <tbody>${rows.map((r) => {
-      const direct = isDirect(r.proxy);
-      const ruleLabel = r.rule_payload ? `${r.rule}/${r.rule_payload}` : r.rule;
-      return `<tr>
-        <td class="dim" style="font-family:var(--mono);font-size:10.5px">${esc(r.day)}</td>
-        <td class="name">${esc(r.proc)}</td>
-        <td class="name">${esc(r.host)}</td>
-        <td><span class="tag ${direct ? "is-direct" : "is-proxied"}">${esc(direct ? "直连" : r.proxy)}</span></td>
-        <td class="dim" style="font-family:var(--mono);font-size:10px;max-width:180px;overflow:hidden;text-overflow:ellipsis">${esc(ruleLabel || "—")}</td>
-        <td class="num" style="color:var(--down-hue)">${fmtBytes(r.down)}</td>
-        <td class="num" style="color:var(--up-hue)">${fmtBytes(r.up)}</td>
-        <td class="num">${r.hits || 0}</td>
-        <td class="num dim">${r.last_seen ? fmtTime(r.last_seen) : "—"}</td>
-      </tr>`;
-    }).join("")}</tbody>
-  `;
+  renderTable(host, {
+    compact: true,
+    columns: [
+      { title: "日期", width: "92px", render: (r) => `<span class="cell-mono dim">${esc(r.day)}</span>` },
+      { title: "进程", width: "150px", render: (r) => `<span class="cell-name">${esc(r.proc)}</span>` },
+      { title: "域名", render: (r) => `<span class="cell-name" title="${esc(r.host)}">${esc(r.host)}</span>` },
+      {
+        title: "出口",
+        width: "168px",
+        render: (r) => createTag({
+          label: isDirect(r.proxy) ? "直连" : r.proxy,
+          variant: isDirect(r.proxy) ? "neutral" : "success",
+        }).el,
+      },
+      {
+        title: "规则",
+        width: "132px",
+        render: (r) => `<span class="cell-mono dim" title="${esc(r.rule_payload ? r.rule + "/" + r.rule_payload : r.rule)}">${
+          esc(r.rule_payload ? `${r.rule}/${r.rule_payload}` : (r.rule || "—"))}</span>`,
+      },
+      { title: "下行", align: "right", width: "78px", render: (r) => `<span class="num-down">${fmtBytes(r.down)}</span>` },
+      { title: "上行", align: "right", width: "78px", render: (r) => `<span class="num-up">${fmtBytes(r.up)}</span>` },
+      { title: "次数", align: "right", width: "62px", render: (r) => r.hits || 0 },
+      { title: "最后活动", align: "right", width: "76px", render: (r) => `<span class="cell-mono dim">${r.last_seen ? fmtTime(r.last_seen) : "—"}</span>` },
+    ],
+    rows,
+  });
 }
 
 function renderEvents(d) {
-  const list = $("event-list");
+  const host = $("events-host");
   const evs = d.events || [];
   const badge = $("event-count");
 
@@ -566,18 +719,28 @@ function renderEvents(d) {
     badge.title = alerts ? `今天有 ${alerts} 条流量告警` : "";
   }
 
+  host.innerHTML = "";
+
   if (!evs.length) {
-    list.innerHTML = `<li class="event-item"><span class="event-msg">暂无事件</span></li>`;
+    host.appendChild(createEmpty({ description: "暂无事件记录", icon: "clock" }).el);
     return;
   }
 
-  list.innerHTML = evs.map((e) => {
-    const cls = e.kind === "node" ? "k-node" : e.kind === "alert" ? "k-alert" : "";
-    return `<li class="event-item ${cls}">
-      <span class="event-time">${fmtTime(e.ts)}</span>
-      <span class="event-msg">${esc(e.message)}</span>
-    </li>`;
-  }).join("");
+  const tl = createTimeline({
+    items: evs.map((e) => ({
+      title: e.message,
+      timestamp: fmtTime(e.ts),
+      status: e.kind === "alert" ? "err" : e.kind === "node" ? "warn" : "muted",
+    })),
+  });
+
+  // 告警行整行标红，让它在事件流里一眼可辨
+  evs.forEach((e, i) => {
+    const item = tl.el.children[i];
+    if (item && e.kind === "alert") item.classList.add("is-alert");
+  });
+
+  host.appendChild(tl.el);
 }
 
 /* ══════════════════════════ 数据拉取 ══════════════════════════ */
@@ -590,10 +753,10 @@ async function fetchData() {
     if (!r.ok) throw new Error("HTTP " + r.status);
     state.data = await r.json();
     renderAll();
-  } catch (e) {
-    $("status-text").textContent = "服务未响应";
-    $("pill-status").classList.remove("is-online");
-    $("pill-status").classList.add("is-offline");
+  } catch {
+    ui.status.el.className = "rui-badge rui-badge--danger";
+    ui.status.el.querySelector(".rui-status-dot").className = "rui-status-dot rui-status-dot--err";
+    ui.status.setLabel("服务未响应");
   } finally {
     state.loading = false;
   }
@@ -608,6 +771,11 @@ async function fetchRecords() {
     state.records = j.rows || [];
     renderRecords();
   } catch { /* ignore */ }
+}
+
+function refresh() {
+  fetchData();
+  if (state.tab === "records") fetchRecords();
 }
 
 function renderAll() {
@@ -628,24 +796,16 @@ function renderAll() {
 
 /* ══════════════════════════ 交互 ══════════════════════════ */
 
-const TABS = ["chain", "procs", "hosts", "routes", "records"];
-
 function activateTab(name, updateHash) {
   if (!TABS.includes(name)) name = "chain";
   state.tab = name;
-  document.querySelectorAll(".tab").forEach((b) => {
-    b.classList.toggle("is-active", b.dataset.tab === name);
-  });
+  ui.tabs.setValue(name);
   document.querySelectorAll(".panel").forEach((p) => p.classList.add("is-hidden"));
   const panel = $("panel-" + name);
   if (panel) panel.classList.remove("is-hidden");
   if (updateHash) syncUrl();
   if (name === "records") fetchRecords();
 }
-
-document.querySelectorAll(".tab").forEach((btn) => {
-  btn.addEventListener("click", () => activateTab(btn.dataset.tab, true));
-});
 
 window.addEventListener("hashchange", () => {
   activateTab(readUrl(), false);
@@ -677,135 +837,95 @@ function wireSort(containerId, field) {
     });
   });
 }
-wireSort("sort-procs", "sortProcs");
-wireSort("sort-hosts", "sortHosts");
-
-/* ── 全局筛选 ── */
 
 let searchTimer = null;
-$("f-q").addEventListener("input", (e) => {
-  state.q = e.target.value.trim();
-  syncFilterControls();
-  syncUrl();
-  clearTimeout(searchTimer);
-  searchTimer = setTimeout(() => {
-    fetchData();
-    if (state.tab === "records") fetchRecords();
-  }, 240);
-});
 
-$("f-q-clear").addEventListener("click", () => {
-  $("f-q").value = "";
-  state.q = "";
-  syncFilterControls();
-  syncUrl();
-  fetchData();
-  if (state.tab === "records") fetchRecords();
-  $("f-q").focus();
-});
-
-$("f-exit").addEventListener("change", (e) => {
-  state.exit = e.target.value;
-  syncFilterControls();
-  syncUrl();
-  fetchData();
-  if (state.tab === "records") fetchRecords();
-});
-
-$("f-rule").addEventListener("change", (e) => {
-  state.rule = e.target.value;
-  syncFilterControls();
-  syncUrl();
-  fetchData();
-  if (state.tab === "records") fetchRecords();
-});
-
-$("f-day").addEventListener("change", (e) => {
-  state.day = e.target.value;
-  syncUrl();
-  fetchData();
-  if (state.tab === "records") fetchRecords();
-});
-
-$("f-reset").addEventListener("click", () => {
-  $("f-q").value = "";
-  $("f-exit").value = "";
-  $("f-rule").value = "";
+function resetFilters() {
   state.q = "";
   state.exit = "";
   state.rule = "";
   state.filter = "all";
+  ui.search.setValue("");
+  ui.exit.setValue("");
+  ui.rule.setValue("");
   document.querySelectorAll("#chain-filter .seg-btn").forEach((b) => {
     b.classList.toggle("is-active", b.dataset.f === "all");
   });
   syncFilterControls();
   syncUrl();
-  fetchData();
-  if (state.tab === "records") fetchRecords();
-  toast("已清空筛选");
-});
+  refresh();
+  toast.info("已清空筛选");
+}
 
 /* 点击行 / 标签继续筛选 */
 document.addEventListener("click", (e) => {
-  const ruleBtn = e.target.closest("button.tag[data-rule]");
-  if (ruleBtn) {
-    const v = ruleBtn.dataset.rule;
+  const ruleTag = e.target.closest("[data-rule]");
+  if (ruleTag) {
+    const v = ruleTag.dataset.rule;
     state.rule = state.rule === v ? "" : v;
-    $("f-rule").value = state.rule;
+    ui.rule.setValue(state.rule);
     syncFilterControls();
     syncUrl();
-    fetchData();
-    if (state.tab === "records") fetchRecords();
+    refresh();
     return;
   }
 
   const procRow = e.target.closest("tr[data-proc]");
   if (procRow) {
     state.q = procRow.dataset.proc;
-    $("f-q").value = state.q;
+    ui.search.setValue(state.q);
     syncFilterControls();
     activateTab("records", true);
-    fetchData();
-    fetchRecords();
+    refresh();
     return;
   }
 
   const hostRow = e.target.closest("tr[data-host]");
   if (hostRow) {
     state.q = hostRow.dataset.host;
-    $("f-q").value = state.q;
+    ui.search.setValue(state.q);
     syncFilterControls();
     activateTab("records", true);
-    fetchData();
-    fetchRecords();
+    refresh();
   }
 });
 
-/* 快捷键：1-5 切换标签，/ 聚焦搜索，Esc 清空筛选 */
+/* 快捷键：1-5 切换标签，/ 聚焦搜索，Esc 清空搜索 */
 document.addEventListener("keydown", (e) => {
-  if (e.target.matches("input, textarea, select")) {
-    if (e.key === "Escape" && e.target.id === "f-q") {
-      e.target.value = "";
+  const inField = e.target.matches("input, textarea, select");
+  if (inField) {
+    if (e.key === "Escape" && e.target === ui.search.el) {
       state.q = "";
+      ui.search.setValue("");
       syncFilterControls();
-      fetchData();
-      if (state.tab === "records") fetchRecords();
+      refresh();
     }
     return;
   }
   const idx = ["1", "2", "3", "4", "5"].indexOf(e.key);
   if (idx >= 0) {
-    const tabs = document.querySelectorAll(".tab");
-    if (tabs[idx]) tabs[idx].click();
+    activateTab(TABS[idx], true);
     return;
   }
   if (e.key === "/") {
     e.preventDefault();
-    $("f-q").focus();
+    ui.search.el.focus();
   }
 });
 
 /* ══════════════════════════ 启动 ══════════════════════════ */
+
+buildTopbar();
+buildTabs();
+buildFilters();
+
+ui.cover = createProgress({ percent: 100, showText: false, className: "cover-progress" });
+ui.coverLabel = $("cover-pct");
+$("cover-host").appendChild(ui.cover.el);
+
+initTooltip();
+wireSort("sort-procs", "sortProcs");
+wireSort("sort-hosts", "sortHosts");
 
 activateTab(readUrl(), false);
 syncFilterControls();
