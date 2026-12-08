@@ -527,6 +527,26 @@ body {
   text-overflow: clip;
 }
 
+/* 窄屏：先砍掉「次数」「最后活动」两个次要列，把宽度让给域名。
+   不砍的话固定布局下域名列会被压到只剩一个字。 */
+@media (max-width: 1180px) {
+  .rui-table.is-compact th:nth-child(8),
+  .rui-table.is-compact td:nth-child(8),
+  .rui-table.is-compact th:nth-child(9),
+  .rui-table.is-compact td:nth-child(9) {
+    display: none;
+  }
+}
+
+@media (max-width: 900px) {
+  .rui-table.is-compact th:nth-child(2),
+  .rui-table.is-compact td:nth-child(2),
+  .rui-table.is-compact th:nth-child(5),
+  .rui-table.is-compact td:nth-child(5) {
+    display: none;
+  }
+}
+
 /* 表格里的迷你占比条：去掉数字标签，只留 4px 高的槽 */
 .bar-mini { width: 88px; margin-left: auto; }
 
