@@ -9,7 +9,7 @@
 也可以在命令行里：
 
 ```powershell
-cd D:\Myscript\traffic-dashboard
+cd D:\Mygit\traffic-dashboard
 node server.js
 ```
 
@@ -78,6 +78,18 @@ node server.js
 - **覆盖率** — 台账 / 内核。绿色 ≥95%，琥珀 ≥80%，红色更低
 
 这个数字只比「同一段时间」，不跟历史总量混在一起——否则内核重启归零或台账含旧数据都会让它变成假的 100%。
+
+## 界面
+
+界面基于 [richuff-ui](https://github.com/richuff/richuff-ui) 的设计系统：靛蓝品牌色、发丝级边框、卡片化面板、统一的间距与动效节奏。
+
+组件以 **vendor 形式**放在 `public/vendor/richuff-ui/`（约 136 KB，只保留 vanilla 版和图标注册表），服务端静态目录直接托管，不需要 `npm install`，也不依赖 CDN：
+
+- `richuff-ui.css` — 设计令牌（颜色/字号/圆角/阴影/缓动）与 `rui-*` 组件样式
+- `vanilla/index.js` — 39 个零框架组件工厂，`app.js` 以 ESM 方式 `import`
+- `icons/lucideRegistry.js` — Lucide 图标注册表
+
+`public/styles.css` 只写 richuff-ui 没覆盖的部分：页面栅格、转发链路行、迷你流量条、响应式断点。
 
 ## 它是怎么连上内核的
 
