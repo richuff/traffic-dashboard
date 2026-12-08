@@ -1,0 +1,222 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>流量转发台 · Traffic Ledger</title>
+<link rel="stylesheet" href="/styles.css">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='7' fill='%23ffffff' stroke='%23d9dfe5'/><path d='M7 22 L13 10 L19 22 L25 10' stroke='%230f9d76' stroke-width='2.6' fill='none' stroke-linecap='round' stroke-linejoin='round'/></svg>">
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand">
+    <svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true">
+      <path d="M5 23 L11 9 L17 23 L23 9 L28 20" fill="none" stroke="currentColor" stroke-width="2.6"
+            stroke-linecap="round" stroke-linejoin="round"/>
+    </svg>
+    <div class="brand-text">
+      <h1>流量转发台</h1>
+      <span class="brand-sub">Traffic Ledger</span>
+    </div>
+  </div>
+
+  <div class="topbar-meta">
+    <div class="pill" id="pill-status">
+      <i class="dot"></i><span id="status-text">连接中</span>
+    </div>
+    <div class="pill pill-quiet" title="当前分流节点">
+      <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2v12M8 2 5 5M8 2l3 3" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+      <span id="node-text">—</span>
+    </div>
+    <div class="pill pill-quiet" id="version-pill" title="Mihomo 内核版本">—</div>
+    <div class="pill pill-quiet" id="poll-pill" title="采集状态">—</div>
+  </div>
+</header>
+
+<main class="layout">
+
+  <!-- ══════════ 主区 ══════════ -->
+  <section class="main-col">
+
+    <div class="toolbar">
+      <div class="tabs" role="tablist">
+        <button class="tab is-active" role="tab" data-tab="chain">转发链路</button>
+        <button class="tab" role="tab" data-tab="procs">进程</button>
+        <button class="tab" role="tab" data-tab="hosts">域名</button>
+        <button class="tab" role="tab" data-tab="routes">规则</button>
+        <button class="tab" role="tab" data-tab="records">台账</button>
+      </div>
+
+      <div class="filters">
+        <div class="search-field">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.4" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M10.3 10.3 14 14" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+          <input class="input" id="f-q" type="search" placeholder="搜索进程 / 域名 / 出口 / 规则…" autocomplete="off" spellcheck="false">
+          <button class="clear-btn" id="f-q-clear" type="button" title="清空搜索" aria-label="清空搜索" hidden>
+            <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+          </button>
+        </div>
+
+        <select class="input select" id="f-exit" title="按出口筛选">
+          <option value="">全部出口</option>
+          <option value="proxied">仅已代理</option>
+          <option value="direct">仅直连</option>
+        </select>
+
+        <select class="input select" id="f-rule" title="按规则类型筛选">
+          <option value="">全部规则</option>
+        </select>
+
+        <select class="input select" id="f-day" title="选择日期">
+        </select>
+
+        <button class="ghost-btn" id="f-reset" type="button" title="清空所有筛选">重置</button>
+      </div>
+    </div>
+
+    <div class="filter-note" id="filter-note" hidden></div>
+
+    <!-- 转发链路 -->
+    <div class="panel" id="panel-chain">
+      <div class="panel-head">
+        <div>
+          <h2>实时转发链路</h2>
+          <p class="panel-desc">当前活跃连接，按流量排序。链路末端即为出口节点——显示 <b>直连</b> 意味着没走代理。</p>
+        </div>
+        <div class="seg" id="chain-filter">
+          <button class="seg-btn is-active" data-f="all">全部</button>
+          <button class="seg-btn" data-f="proxied">已代理</button>
+          <button class="seg-btn" data-f="direct">直连</button>
+        </div>
+      </div>
+      <div class="chain-head">
+        <span>转发路径</span>
+        <span class="ch-num">下行</span>
+        <span class="ch-num">上行</span>
+        <span class="ch-num">连接</span>
+        <span class="ch-num">持续</span>
+      </div>
+      <div class="chain-list" id="chain-list"></div>
+    </div>
+
+    <!-- 进程 -->
+    <div class="panel is-hidden" id="panel-procs">
+      <div class="panel-head">
+        <div>
+          <h2>按进程</h2>
+          <p class="panel-desc">每个进程在今日的累计消耗。点任意一行可按该进程继续筛选。</p>
+        </div>
+        <div class="seg" id="sort-procs">
+          <button class="seg-btn is-active" data-s="total">按总量</button>
+          <button class="seg-btn" data-s="down">按下行</button>
+          <button class="seg-btn" data-s="up">按上行</button>
+          <button class="seg-btn" data-s="hits">按次数</button>
+        </div>
+      </div>
+      <div class="table-wrap"><table class="data-table" id="table-procs"></table></div>
+    </div>
+
+    <!-- 域名 -->
+    <div class="panel is-hidden" id="panel-hosts">
+      <div class="panel-head">
+        <div>
+          <h2>按域名</h2>
+          <p class="panel-desc">今日访问的目标域名累计消耗。点任意一行可按该域名继续筛选。</p>
+        </div>
+        <div class="seg" id="sort-hosts">
+          <button class="seg-btn is-active" data-s="total">按总量</button>
+          <button class="seg-btn" data-s="down">按下行</button>
+          <button class="seg-btn" data-s="up">按上行</button>
+          <button class="seg-btn" data-s="hits">按次数</button>
+        </div>
+      </div>
+      <div class="table-wrap"><table class="data-table" id="table-hosts"></table></div>
+    </div>
+
+    <!-- 规则 -->
+    <div class="panel is-hidden" id="panel-routes">
+      <div class="panel-head">
+        <div>
+          <h2>按分流规则</h2>
+          <p class="panel-desc">哪条规则命中、落到了哪个出口。点规则类型可只看该类。</p>
+        </div>
+      </div>
+      <div class="table-wrap"><table class="data-table" id="table-routes"></table></div>
+    </div>
+
+    <!-- 台账 -->
+    <div class="panel is-hidden" id="panel-records">
+      <div class="panel-head">
+        <div>
+          <h2>原始台账</h2>
+          <p class="panel-desc">按 日 / 进程 / 域名 / 出口 聚合的完整记录。顶部筛选对本页同样生效。</p>
+        </div>
+      </div>
+      <div class="table-wrap"><table class="data-table is-compact" id="table-records"></table></div>
+    </div>
+
+  </section>
+
+  <!-- ══════════ 右栏 ══════════ -->
+  <aside class="rail">
+
+    <div class="card card-hero">
+      <div class="card-label">今日总量</div>
+      <div class="hero-value" id="hero-total">0 B</div>
+      <div class="hero-split">
+        <div class="split-item">
+          <span class="split-key"><i class="swatch swatch-down"></i>下行</span>
+          <span class="split-val" id="hero-down">0 B</span>
+        </div>
+        <div class="split-item">
+          <span class="split-key"><i class="swatch swatch-up"></i>上行</span>
+          <span class="split-val" id="hero-up">0 B</span>
+        </div>
+      </div>
+
+      <div class="spark-wrap">
+        <div class="spark-head">
+          <span id="spark-span">近 30 分钟</span>
+          <span class="spark-legend"><i class="swatch swatch-down"></i>下行</span>
+        </div>
+        <svg class="spark" id="spark" viewBox="0 0 300 76" preserveAspectRatio="none"></svg>
+      </div>
+
+      <div class="mini-grid">
+        <div class="mini"><span class="mini-k">活跃连接</span><span class="mini-v" id="m-active">0</span></div>
+        <div class="mini"><span class="mini-k">进程</span><span class="mini-v" id="m-procs">0</span></div>
+        <div class="mini"><span class="mini-k">域名</span><span class="mini-v" id="m-hosts">0</span></div>
+        <div class="mini"><span class="mini-k">命中</span><span class="mini-v" id="m-hits">0</span></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-label">采集覆盖率<b class="cover-pct" id="cover-pct">100%</b></div>
+      <div class="kv"><span>本次内核</span><b id="k-sess">0 B</b></div>
+      <div class="kv"><span>本次台账</span><b id="k-sess-ledger">0 B</b></div>
+      <div class="kv"><span>未归因</span><b id="k-gap">0 B</b></div>
+      <div class="cover-track"><span class="cover-fill" id="cover-fill"></span></div>
+      <p class="cover-note" id="cover-note">2 秒轮询看不到秒级短连接，差额即「未归因」。今日内核累计 <b id="k-daytotal">0 B</b>。</p>
+    </div>
+
+    <div class="card">
+      <div class="card-label">内核累计（自启动）</div>
+      <div class="kv"><span>上行</span><b id="k-up">0 B</b></div>
+      <div class="kv"><span>下行</span><b id="k-down">0 B</b></div>
+      <div class="kv"><span>台账已记</span><b id="k-ledger">0 B</b></div>
+      <div class="kv"><span>采集轮次</span><b id="k-polls">0</b></div>
+    </div>
+
+    <div class="card">
+      <div class="card-label">事件<span class="event-count" id="event-count" hidden>0</span></div>
+      <ul class="event-list" id="event-list"></ul>
+    </div>
+
+  </aside>
+</main>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<script src="/app.js"></script>
+</body>
+</html>
