@@ -17,6 +17,11 @@ const ROOT = __dirname;
 const PUBLIC = path.join(ROOT, "public");
 const DB_FILE = path.join(ROOT, "traffic.db");
 
+/* Clash Verge 配置目录与订阅设置 */
+const APPDATA = process.env.APPDATA || path.join(process.env.USERPROFILE || "", "AppData", "Roaming");
+const CLASH_DIR = path.join(APPDATA, "io.github.clash-verge-rev.clash-verge-rev");
+const SUB_FILE = path.join(ROOT, "subscription.json"); // { url, name } — 用户手动填的订阅地址
+
 /* ══════════════════════════ 数据库 ══════════════════════════ */
 
 const db = new DatabaseSync(DB_FILE);
@@ -623,6 +628,226 @@ function buildRecords({ day, q, exit, ruleType, limit }) {
   return db.prepare(sql).all(...args);
 }
 
+/* ══════════════════════════ Clash Verge 状态 / 配置 / 流量余额 ══════════════════════════ */
+
+/* 读取配置文件时遮盖敏感字段（密码 / uuid / secret / token） */
+function redactYaml(text) {
+  return String(text)
+    .split(/\r?\n/)
+    .map((line) =>
+      line.replace(
+        /(password|uuid|secret|token|authorization|api-key|private-key)\s*:\s*(\S+)/gi,
+        (m, k, v) => `${k}: ${v.length > 4 ? v.slice(0, 3) + "****" + v.slice(-2) : "****"}`
+      )
+    )
+    .join("\n");
+}
+
+/* 允许浏览的配置文件白名单（相对 CLASH_DIR） */
+const CLASH_FILES = [
+  { key: "clash-verge.yaml", label: "clash-verge.yaml · Verge 设置", path: "clash-verge.yaml" },
+  { key: "config.yaml", label: "config.yaml · 内核运行配置", path: "config.yaml" },
+  { key: "verge.yaml", label: "verge.yaml · Verge 偏好", path: "verge.yaml" },
+  { key: "profiles.yaml", label: "profiles.yaml · 配置文件索引", path: "profiles.yaml" },
+  { key: "dns_config.yaml", label: "dns_config.yaml · DNS 配置", path: "dns_config.yaml" },
+  { key: "Merge.yaml", label: "Merge.yaml · 合并片段", path: path.join("profiles", "Merge.yaml") },
+  { key: "Script.js", label: "Script.js · 脚本片段", path: path.join("profiles", "Script.js") },
+];
+
+/* 文件条目 = 固定白名单 + 当前生效的 profile（动态） */
+function getFileEntries() {
+  const list = CLASH_FILES.slice();
+  const cur = currentProfile();
+  if (cur && !list.some((f) => f.key === "profile-" + cur)) {
+    list.push({
+      key: "profile-" + cur,
+      label: `profile · ${cur}（当前生效）`,
+      path: path.join("profiles", cur + ".yaml"),
+    });
+  }
+  return list;
+}
+
+function resolveClashFile(key) {
+  const item = getFileEntries().find((f) => f.key === key);
+  if (!item) return null;
+  return { ...item, abs: path.join(CLASH_DIR, item.path) };
+}
+
+function listClashFiles() {
+  return getFileEntries().map((f) => {
+    const abs = path.join(CLASH_DIR, f.path);
+    let size = 0;
+    let mtime = 0;
+    let exists = false;
+    try {
+      const st = fs.statSync(abs);
+      size = st.size;
+      mtime = st.mtimeMs;
+      exists = true;
+    } catch { /* ignore */ }
+    return { key: f.key, label: f.label, size, mtime, exists };
+  });
+}
+
+/* 当前生效的 profile（从 profiles.yaml 的 current 字段读） */
+function currentProfile() {
+  try {
+    const txt = fs.readFileSync(path.join(CLASH_DIR, "profiles.yaml"), "utf8");
+    const m = txt.match(/^\s*current:\s*['"]?([^'"\s]+)/m);
+    return m ? m[1] : null;
+  } catch {
+    return null;
+  }
+}
+
+function readSubscription() {
+  try {
+    return JSON.parse(fs.readFileSync(SUB_FILE, "utf8"));
+  } catch {
+    return {};
+  }
+}
+
+function writeSubscription(obj) {
+  fs.writeFileSync(SUB_FILE, JSON.stringify(obj, null, 2), "utf8");
+}
+
+/* 从订阅 URL 拉取 userinfo（机场流量信息），带超时，失败返回错误说明 */
+async function fetchSubscriptionInfo(url) {
+  if (!url) return { error: "未配置订阅地址" };
+  try {
+    const u = new URL(url);
+    const res = await fetch(u.toString(), {
+      headers: { "User-Agent": "clash-verge/v1.19" },
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!res.ok) return { error: "HTTP " + res.status };
+    const text = await res.text();
+    try {
+      const j = JSON.parse(text);
+      return { format: "json", data: j };
+    } catch {
+      // base64 订阅内容不直接包含流量信息，只回传头部线索
+      let decoded = text;
+      try { decoded = Buffer.from(text.trim(), "base64").toString("utf8"); } catch { /* ignore */ }
+      const info = decoded.match(/(traffic|remaining|expire|userinfo)[^\n]{0,160}/i);
+      return {
+        format: "base64",
+        bytes: text.length,
+        profileName: (decoded.match(/proxy-groups:[\s\S]{0,40}/i) || [])[0] || null,
+        hint: info ? info[0] : "订阅内容为节点列表，未直接包含流量字段",
+        raw: decoded.slice(0, 800),
+      };
+    }
+  } catch (e) {
+    return { error: e.message };
+  }
+}
+
+/* 本机流量消耗：今天 / 本月 / 近 30 天，直接来自台账数据库 */
+function localUsage() {
+  const today = dayStr(Date.now());
+  const month = today.slice(0, 7);
+  const row = (where, args) => {
+    try {
+      return db.prepare(
+        `SELECT COALESCE(SUM(up),0) AS up, COALESCE(SUM(down),0) AS down,
+                COALESCE(SUM(hits),0) AS hits, COUNT(DISTINCT day) AS days
+         FROM traffic_daily WHERE ${where}`
+      ).get(...args);
+    } catch {
+      return { up: 0, down: 0, hits: 0, days: 0 };
+    }
+  };
+  const todayRow = row("day = ?", [today]);
+  const monthRow = row("substr(day,1,7) = ?", [month]);
+  const thirty = row("day >= date(?, '-30 day')", [today]);
+  const sum = (r) => (Number(r.up) || 0) + (Number(r.down) || 0);
+  return {
+    today: { up: todayRow.up, down: todayRow.down, total: sum(todayRow), hits: todayRow.hits },
+    month: { up: monthRow.up, down: monthRow.down, total: sum(monthRow), hits: monthRow.hits, label: month },
+    last30: { up: thirty.up, down: thirty.down, total: sum(thirty), hits: thirty.hits, days: thirty.days },
+  };
+}
+
+async function buildClashStatus() {
+  const out = {
+    online: state.online,
+    version: state.version,
+    lastError: state.lastError,
+    pipe: pipeName,
+    mode: "",
+    tun: null,
+    groups: state.groups,
+    currentNode: state.node,
+    rules: 0,
+    connections: state.conns.length,
+    proxyCount: 0,
+    config: null,
+  };
+  try {
+    const c = await apiGet("/configs");
+    out.mode = c.mode || "";
+    out.tun = c.tun || null;
+    out.config = {
+      mixedPort: c["mixed-port"],
+      socksPort: c["socks-port"],
+      allowLan: c["allow-lan"],
+      ipv6: c.ipv6,
+      logLevel: c["log-level"],
+      interfaceName: c["interface-name"] || "",
+    };
+  } catch (e) {
+    out.configError = e.message;
+  }
+  try {
+    const p = await apiGet("/proxies");
+    out.proxyCount = Object.keys(p.proxies || {}).length;
+  } catch { /* ignore */ }
+  try {
+    const r = await apiGet("/rules");
+    out.rules = (r.rules || []).length;
+  } catch { /* ignore */ }
+  return out;
+}
+
+async function buildProxyDetail() {
+  const p = await apiGet("/proxies");
+  const proxies = p.proxies || {};
+  const groups = [];
+  const nodes = [];
+  for (const [name, v] of Object.entries(proxies)) {
+    const item = {
+      name,
+      type: v.type,
+      alive: !!v.alive,
+      now: v.now || null,
+      all: v.all || null,
+      provider: v["provider-name"] || "",
+      history: (v.history || []).slice(-3),
+    };
+    if (Array.isArray(v.all)) groups.push(item);
+    else nodes.push(item);
+  }
+  return { groups, nodes, nodeCount: nodes.length, groupCount: groups.length };
+}
+
+async function buildRuleDetail() {
+  const r = await apiGet("/rules");
+  const rules = (r.rules || []).map((x) => ({
+    type: x.type,
+    payload: x.payload,
+    proxy: x.proxy,
+    size: x.size,
+    hit: (x.extra && x.extra.hitCount) || 0,
+    miss: (x.extra && x.extra.missCount) || 0,
+    disabled: !!(x.extra && x.extra.disabled),
+  }));
+  rules.sort((a, b) => b.hit - a.hit);
+  return { rules, total: rules.length };
+}
+
 /* ══════════════════════════ HTTP ══════════════════════════ */
 
 const MIME = {
@@ -644,7 +869,7 @@ function json(res, code, obj) {
   res.end(body);
 }
 
-const server = http.createServer((req, res) => {
+const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, "http://localhost");
 
   if (url.pathname === "/api/data") {
@@ -673,6 +898,90 @@ const server = http.createServer((req, res) => {
     } catch (e) {
       return json(res, 500, { error: e.message });
     }
+  }
+
+  /* ── Clash Verge 状态 / 代理 / 规则 ── */
+  if (url.pathname === "/api/clash/status") {
+    try {
+      return json(res, 200, await buildClashStatus());
+    } catch (e) {
+      return json(res, 500, { error: e.message });
+    }
+  }
+
+  if (url.pathname === "/api/clash/proxies") {
+    try {
+      return json(res, 200, await buildProxyDetail());
+    } catch (e) {
+      return json(res, 500, { error: e.message });
+    }
+  }
+
+  if (url.pathname === "/api/clash/rules") {
+    try {
+      return json(res, 200, await buildRuleDetail());
+    } catch (e) {
+      return json(res, 500, { error: e.message });
+    }
+  }
+
+  /* ── 配置文件浏览 ── */
+  if (url.pathname === "/api/clash/files") {
+    return json(res, 200, { dir: CLASH_DIR, files: listClashFiles(), current: currentProfile() });
+  }
+
+  if (url.pathname === "/api/clash/file") {
+    const key = url.searchParams.get("key") || "";
+    const f = resolveClashFile(key);
+    if (!f) return json(res, 404, { error: "未知配置文件" });
+    try {
+      const raw = fs.readFileSync(f.abs, "utf8");
+      return json(res, 200, {
+        key: f.key,
+        label: f.label,
+        path: f.abs,
+        content: redactYaml(raw),
+        lines: raw.split(/\r?\n/).length,
+        redacted: true,
+      });
+    } catch (e) {
+      return json(res, 500, { error: e.message });
+    }
+  }
+
+  /* ── 流量余额：本机用量 + 订阅信息 ── */
+  if (url.pathname === "/api/clash/quota") {
+    try {
+      const sub = readSubscription();
+      let remote = null;
+      if (sub.url) remote = await fetchSubscriptionInfo(sub.url);
+      return json(res, 200, {
+        local: localUsage(),
+        subscription: { url: sub.url || "", name: sub.name || "" },
+        remote,
+        updated: Date.now(),
+      });
+    } catch (e) {
+      return json(res, 500, { error: e.message });
+    }
+  }
+
+  if (url.pathname === "/api/clash/subscription" && req.method === "POST") {
+    let body = "";
+    req.on("data", (d) => (body += d));
+    req.on("end", () => {
+      try {
+        const obj = JSON.parse(body || "{}");
+        if (!obj.url || !/^https?:\/\//i.test(obj.url)) {
+          return json(res, 400, { error: "需要合法的 http(s) 订阅地址" });
+        }
+        writeSubscription({ url: obj.url, name: obj.name || "" });
+        return json(res, 200, { ok: true });
+      } catch (e) {
+        return json(res, 500, { error: e.message });
+      }
+    });
+    return;
   }
 
   if (url.pathname === "/api/reset" && req.method === "POST") {

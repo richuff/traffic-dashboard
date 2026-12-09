@@ -49,7 +49,7 @@ function isDirect(proxy) {
 
 /* ══════════════════════════ 状态 ══════════════════════════ */
 
-const TABS = ["chain", "procs", "hosts", "routes", "records"];
+const TABS = ["chain", "procs", "hosts", "routes", "stats", "clash", "records"];
 
 const state = {
   tab: "chain",
@@ -60,6 +60,9 @@ const state = {
   loading: false,
   sortProcs: "total",
   sortHosts: "total",
+  statsRange: 7,
+  clashView: "status",
+  clashData: null,
   q: "",
   exit: "",
   rule: "",
@@ -98,6 +101,8 @@ function buildTabs() {
       { value: "procs", label: "进程", icon: "cpu" },
       { value: "hosts", label: "域名", icon: "link" },
       { value: "routes", label: "规则", icon: "route" },
+      { value: "stats", label: "统计", icon: "pie-chart" },
+      { value: "clash", label: "Clash", icon: "settings" },
       { value: "records", label: "台账", icon: "table" },
     ],
     value: state.tab,
@@ -667,6 +672,169 @@ function renderRoutes(d) {
   });
 }
 
+/* ══════════════════════════ 渲染：统计 ══════════════════════════ */
+
+/* 按天过滤：state.day 有值时只留那一天，否则取近 N 天 */
+function statsDays(d) {
+  const all = d.days || [];
+  if (state.day) return all.filter((x) => x.day === state.day);
+  if (state.statsRange === "all") return all.slice().reverse();
+  return all.filter((x) => {
+    const diff = (Date.now() - new Date(x.day + "T00:00:00").getTime()) / 86400000;
+    return diff >= 0 && diff < state.statsRange;
+  }).reverse();
+}
+
+function statsSum(rows) {
+  let up = 0, down = 0;
+  for (const r of rows) { up += r.up || 0; down += r.down || 0; }
+  return { up, down, total: up + down };
+}
+
+function statsKpiCard(label, value, sub, cls) {
+  const el = document.createElement("div");
+  el.className = "stat-kpi";
+  if (cls) el.className += " " + cls;
+  el.innerHTML =
+    `<div class="stat-kpi__label">${esc(label)}</div>` +
+    `<div class="stat-kpi__value">${esc(value)}</div>` +
+    (sub ? `<div class="stat-kpi__sub">${esc(sub)}</div>` : "");
+  return el;
+}
+
+/* 纵向柱状图：纯 DOM + CSS，按总量缩放 */
+function renderBarChart(host, rows, valueOf, labelOf, fmt) {
+  host.innerHTML = "";
+  if (!rows.length) {
+    showEmpty(host, "该时间范围内没有流量数据。", "activity");
+    return;
+  }
+  const max = Math.max(...rows.map(valueOf), 1);
+  const wrap = document.createElement("div");
+  wrap.className = "bars";
+  for (const r of rows) {
+    const v = valueOf(r);
+    const col = document.createElement("div");
+    col.className = "bar-col";
+    col.title = `${labelOf(r)}：${fmt(v)}`;
+    const num = document.createElement("span");
+    num.className = "bar-num";
+    num.textContent = v > 0 ? fmt(v) : "";
+    const bar = document.createElement("span");
+    bar.className = "bar-fill";
+    bar.style.height = (v / max * 100).toFixed(1) + "%";
+    const label = document.createElement("span");
+    label.className = "bar-label";
+    label.textContent = labelOf(r);
+    col.append(num, bar, label);
+    wrap.appendChild(col);
+  }
+  host.appendChild(wrap);
+}
+
+/* 横向排名条：名称 + 占比条 + 数值 */
+function renderRankList(host, rows, nameOf, valueOf, limit = 10) {
+  host.innerHTML = "";
+  if (!rows.length) {
+    showEmpty(host, "暂无数据。", "inbox");
+    return;
+  }
+  const top = rows.slice().sort((a, b) => valueOf(b) - valueOf(a)).slice(0, limit);
+  const total = rows.reduce((s, r) => s + valueOf(r), 0) || 1;
+  const frag = document.createDocumentFragment();
+  for (const r of top) {
+    const v = valueOf(r);
+    const item = document.createElement("div");
+    item.className = "rank-row";
+    const name = document.createElement("span");
+    name.className = "rank-name";
+    name.textContent = nameOf(r);
+    name.title = nameOf(r);
+    const track = document.createElement("span");
+    track.className = "rank-track";
+    const fill = document.createElement("span");
+    fill.className = "rank-fill";
+    fill.style.width = Math.min(100, v / total * 100).toFixed(1) + "%";
+    track.appendChild(fill);
+    const amount = document.createElement("span");
+    amount.className = "rank-val";
+    amount.textContent = fmtBytes(v);
+    const pct = document.createElement("span");
+    pct.className = "rank-pct";
+    pct.textContent = (v / total * 100).toFixed(0) + "%";
+    item.append(name, track, amount, pct);
+    frag.appendChild(item);
+  }
+  host.appendChild(frag);
+}
+
+/* 按字节聚合到某个字段（如出口、规则），用于分布统计 */
+function aggregateBy(rows, keyOf) {
+  const map = new Map();
+  for (const r of rows) {
+    const k = keyOf(r) || "—";
+    const cur = map.get(k) || { name: k, up: 0, down: 0 };
+    cur.up += r.up || 0;
+    cur.down += r.down || 0;
+    map.set(k, cur);
+  }
+  return [...map.values()];
+}
+
+function renderStats(d) {
+  const days = statsDays(d);
+  const sum = statsSum(days);
+  const dailyAvg = days.length ? sum.total / days.length : 0;
+  const peak = days.slice().sort((a, b) => ((b.up || 0) + (b.down || 0)) - ((a.up || 0) + (a.down || 0)))[0];
+  const upRatio = sum.total ? (sum.up / sum.total * 100).toFixed(1) : "0.0";
+
+  const kpis = $("stats-kpis");
+  kpis.innerHTML = "";
+  kpis.append(
+    statsKpiCard("区间总量", fmtBytes(sum.total), `${days.length} 天`),
+    statsKpiCard("下行", fmtBytes(sum.down), `上行 ${upRatio}%`, "is-down"),
+    statsKpiCard("上行", fmtBytes(sum.up), "", "is-up"),
+    statsKpiCard("日均", fmtBytes(dailyAvg), "按有记录天数"),
+    statsKpiCard("单日峰值", peak ? fmtBytes((peak.up || 0) + (peak.down || 0)) : "—", peak ? peak.day : "", "is-peak"),
+  );
+
+  renderBarChart(
+    $("stats-daily"), days,
+    (r) => (r.up || 0) + (r.down || 0),
+    (r) => r.day.slice(5),
+    fmtBytes,
+  );
+
+  // 今日分时段：用 timeline 的分钟点聚合成小时，只看所选日期（默认今天）
+  const dayKey = state.day || d.day;
+  const dayStart = new Date(dayKey + "T00:00:00").getTime();
+  const dayEnd = dayStart + 86400000;
+  const hours = new Array(24).fill(0);
+  for (const p of (d.timeline || [])) {
+    const ts = p.minute * 60000;
+    if (ts >= dayStart && ts < dayEnd) {
+      hours[new Date(ts).getHours()] += (p.up || 0) + (p.down || 0);
+    }
+  }
+  renderBarChart(
+    $("stats-hours"),
+    hours.map((v, h) => ({ h, v })),
+    (r) => r.v,
+    (r) => String(r.h).padStart(2, "0"),
+    fmtBytes,
+  );
+
+  // 排行与分布：后端已按筛选返回 procs/hosts/routes，统计页复用
+  renderRankList($("stats-procs"), d.procs || [], (r) => r.proc, (r) => (r.up || 0) + (r.down || 0));
+  renderRankList($("stats-hosts"), d.hosts || [], (r) => r.host, (r) => (r.up || 0) + (r.down || 0));
+
+  const proxies = aggregateBy(d.routes || [], (r) => (isDirect(r.proxy) ? "直连" : r.proxy));
+  renderRankList($("stats-proxies"), proxies, (r) => r.name, (r) => r.up + r.down);
+
+  const rules = aggregateBy(d.routes || [], (r) => r.rule || "Match");
+  renderRankList($("stats-rules"), rules, (r) => r.name, (r) => r.up + r.down);
+}
+
 function renderRecords() {
   const host = $("table-records");
   const rows = state.records;
@@ -743,6 +911,249 @@ function renderEvents(d) {
   host.appendChild(tl.el);
 }
 
+/* ══════════════════════════ Clash Verge ══════════════════════════ */
+
+function clashKpi(label, value, sub, cls) {
+  return `<div class="stat-kpi ${cls || ""}">
+    <div class="stat-kpi__label">${esc(label)}</div>
+    <div class="stat-kpi__value">${esc(value)}</div>
+    <div class="stat-kpi__sub">${esc(sub || "")}</div>
+  </div>`;
+}
+
+function renderClashStatus(s) {
+  if (!s) return;
+  $("clash-kpis").innerHTML = [
+    clashKpi("内核状态", s.online ? "在线" : (s.error ? "离线" : "未知"), s.version ? "mihomo " + s.version : "", s.online ? "is-ok" : "is-err"),
+    clashKpi("当前节点", s.currentNode || "—", s.mode ? "模式 " + s.mode : "", "is-brand"),
+    clashKpi("代理节点", s.proxyCount || 0, "个", ""),
+    clashKpi("分流规则", s.rules || 0, "条", ""),
+    clashKpi("活跃连接", s.connections || 0, "条", ""),
+    clashKpi("TUN 模式", s.tun && s.tun.enable ? "已开启" : "关闭", s.tun && s.tun.stack ? "栈 " + s.tun.stack : "", s.tun && s.tun.enable ? "is-peak" : ""),
+  ].join("");
+
+  const c = s.config || {};
+  const kv = (k, v) => `<div class="kv"><span>${esc(k)}</span><b>${esc(v == null || v === "" ? "—" : v)}</b></div>`;
+  $("clash-config").innerHTML =
+    kv("HTTP 混合端口", c.mixedPort) +
+    kv("SOCKS 端口", c.socksPort) +
+    kv("模式", s.mode) +
+    kv("允许局域网", c.allowLan ? "是" : "否") +
+    kv("IPv6", c.ipv6 ? "开启" : "关闭") +
+    kv("日志级别", c.logLevel) +
+    kv("系统代理", s.pipe ? "命名管道已连接" : "未连接") +
+    (s.configError ? `<p class="cover-note is-err">读取内核配置失败：${esc(s.configError)}</p>` : "");
+
+  const t = s.tun;
+  if (t) {
+    const exclude = (t["route-exclude-address"] || []).join(", ");
+    $("clash-tun").innerHTML =
+      kv("启用", t.enable ? "是" : "否") +
+      kv("设备名", t.device) +
+      kv("网络栈", t.stack) +
+      kv("自动路由", t["auto-route"] ? "是" : "否") +
+      kv("自动检测网卡", t["auto-detect-interface"] ? "是" : "否") +
+      kv("虚拟地址", (t["inet4-address"] || []).join(", ")) +
+      `<div class="kv kv--stack"><span>路由排除</span><b>${esc(exclude || "—")}</b></div>`;
+  } else {
+    $("clash-tun").innerHTML = `<p class="cover-note">未获取到 TUN 信息</p>`;
+  }
+
+  const groups = s.groups || [];
+  if (!groups.length) {
+    $("clash-groups").innerHTML = `<p class="cover-note">暂无代理组数据</p>`;
+  } else {
+    $("clash-groups").innerHTML = `<div class="clash-group-list">` + groups.map((g) => `
+      <div class="clash-group">
+        <span class="clash-group-name">${esc(g.name)}</span>
+        <span class="clash-group-now">${esc(g.now || "—")}</span>
+        <span class="clash-group-meta">${g.count || 0} 个候选 · ${esc(g.type || "")}</span>
+      </div>`).join("") + `</div>`;
+  }
+}
+
+function renderClashProxies(d) {
+  if (!d) return;
+  $("clash-proxy-count").textContent = `${d.nodeCount} 节点 / ${d.groupCount} 组`;
+  $("clash-node-count").textContent = `(${d.nodeCount})`;
+
+  const q = ($("clash-proxy-search").value || "").trim().toLowerCase();
+  const match = (name, type) => !q || (name || "").toLowerCase().includes(q) || (type || "").toLowerCase().includes(q);
+
+  const groups = (d.groups || []).filter((g) => match(g.name, g.type));
+  $("clash-proxy-groups").innerHTML = groups.length
+    ? `<div class="clash-group-list">` + groups.map((g) => `
+        <div class="clash-group">
+          <span class="clash-group-name">${esc(g.name)} <small>${esc(g.type)}</small></span>
+          <span class="clash-group-now">→ ${esc(g.now || "—")}</span>
+          <span class="clash-group-meta">${(g.all || []).length} 个候选</span>
+        </div>`).join("") + `</div>`
+    : "";
+
+  const nodes = (d.nodes || []).filter((n) => match(n.name, n.type));
+  const cols = [
+    { title: "节点名", width: "38%", render: (r) => esc(r.name) },
+    { title: "类型", width: "14%", render: (r) => `<span class="cell-tag">${esc(r.type)}</span>` },
+    { title: "状态", width: "10%", render: (r) => `<span class="cell-tag ${r.alive ? "is-ok" : "is-err"}">${r.alive ? "正常" : "失效"}</span>` },
+    { title: "延迟", width: "18%", render: (r) => {
+      const h = r.history || [];
+      const last = h.length ? h[h.length - 1].delay : null;
+      return last ? `<span class="cell-mono">${esc(last)} ms</span>` : `<span class="dim">—</span>`;
+    } },
+    { title: "供应商", width: "20%", render: (r) => `<span class="dim">${esc(r.provider || "—")}</span>` },
+  ];
+  $("clash-nodes").innerHTML = simpleTable(cols, nodes.slice(0, 300));
+}
+
+function renderClashRules(d) {
+  if (!d) return;
+  $("clash-rule-count").textContent = `${d.total} 条规则`;
+  const q = ($("clash-rule-search").value || "").trim().toLowerCase();
+  const rows = (d.rules || []).filter((r) =>
+    !q || [r.type, r.payload, r.proxy].some((x) => (x || "").toLowerCase().includes(q))
+  );
+  const cols = [
+    { title: "#", width: "44px", render: (r, i) => `<span class="cell-mono dim">${i}</span>` },
+    { title: "类型", width: "16%", render: (r) => `<span class="cell-tag">${esc(r.type)}</span>` },
+    { title: "匹配内容", width: "32%", render: (r) => esc(r.payload) },
+    { title: "出口", width: "20%", render: (r) => `<span class="cell-mono">${esc(r.proxy)}</span>` },
+    { title: "命中", width: "12%", render: (r) => `<span class="cell-mono ${r.hit ? "is-ok" : "dim"}">${r.hit}</span>` },
+    { title: "未命中", width: "12%", render: (r) => `<span class="cell-mono dim">${r.miss}</span>` },
+  ];
+  $("clash-rules").innerHTML = simpleTable(cols, rows.slice(0, 400));
+}
+
+function renderClashFiles(meta) {
+  if (!meta) return;
+  const list = meta.files || [];
+  $("clash-file-list").innerHTML = `<div class="clash-dir">${esc(meta.dir)}</div>` + list.map((f) => `
+    <button class="clash-file-item ${f.exists ? "" : "is-missing"}" data-key="${esc(f.key)}">
+      <span class="clash-file-name">${esc(f.label)}</span>
+      <span class="clash-file-size">${f.exists ? fmtBytes(f.size) : "不存在"}</span>
+    </button>`).join("") + `
+    <div class="clash-dir-note">当前生效配置：<b>${esc(meta.current || "—")}</b></div>`;
+
+  list.forEach((f) => {
+    if (!f.exists) return;
+    const btn = $("clash-file-list").querySelector(`[data-key="${f.key}"]`);
+    btn.addEventListener("click", () => loadClashFile(f.key));
+  });
+  // 默认加载当前 profile
+  if (meta.current && !state._clashFileLoaded) {
+    state._clashFileLoaded = true;
+    const key = list.find((f) => f.key.includes(meta.current))?.key || list[0]?.key;
+    if (key) loadClashFile(key);
+  }
+}
+
+async function loadClashFile(key) {
+  try {
+    const r = await fetch("/api/clash/file?key=" + encodeURIComponent(key));
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
+    $("clash-file-head").innerHTML = `<b>${esc(j.label)}</b> <span class="dim">${esc(j.path)} · ${j.lines} 行 · 已遮盖敏感字段</span>`;
+    $("clash-file-content").textContent = j.content;
+    $("clash-file-list").querySelectorAll(".clash-file-item").forEach((b) =>
+      b.classList.toggle("is-active", b.dataset.key === key)
+    );
+  } catch (e) {
+    $("clash-file-content").textContent = "加载失败：" + e.message;
+  }
+}
+
+function renderQuota(q) {
+  if (!q) return;
+  const l = q.local || {};
+  const today = l.today || {};
+  const month = l.month || {};
+  const last30 = l.last30 || {};
+  $("quota-kpis").innerHTML = [
+    clashKpi("今日消耗", fmtBytes(today.total), `${today.hits || 0} 次命中`, "is-brand"),
+    clashKpi("本月消耗", fmtBytes(month.total), month.label || "", "is-peak"),
+    clashKpi("近 30 天", fmtBytes(last30.total), `${last30.days || 0} 天有数据`, ""),
+    clashKpi("今日下行", fmtBytes(today.down), "↑ " + fmtBytes(today.up), ""),
+  ].join("");
+
+  const rows = [
+    { 范围: "今日 (" + (q.local ? new Date().toLocaleDateString("zh-CN") : "") + ")", 上行: today.up, 下行: today.down, 合计: today.total, 命中: today.hits },
+    { 范围: "本月 (" + (month.label || "") + ")", 上行: month.up, 下行: month.down, 合计: month.total, 命中: month.hits },
+    { 范围: "近 30 天", 上行: last30.up, 下行: last30.down, 合计: last30.total, 命中: last30.hits },
+  ];
+  const cols = [
+    { title: "范围", width: "30%", render: (r) => esc(r.范围) },
+    { title: "上行", width: "18%", render: (r) => fmtBytes(r.上行) },
+    { title: "下行", width: "18%", render: (r) => fmtBytes(r.下行) },
+    { title: "合计", width: "20%", render: (r) => `<b>${fmtBytes(r.合计)}</b>` },
+    { title: "命中", width: "14%", render: (r) => esc(r.命中 || 0) },
+  ];
+  $("quota-local").innerHTML = simpleTable(cols, rows);
+
+  // 订阅
+  const sub = q.subscription || {};
+  if (sub.url) $("quota-sub-url").value = sub.url;
+  if (sub.name) $("quota-sub-name").value = sub.name;
+
+  const r = q.remote;
+  let html = "";
+  if (!r) {
+    html = `<p class="cover-note">未配置订阅地址。填入订阅/用户信息接口地址后点「保存并查询」。</p>`;
+  } else if (r.error) {
+    html = `<p class="cover-note is-err">拉取失败：${esc(r.error)}</p>`;
+  } else if (r.format === "json") {
+    const d = r.data || {};
+    // 常见机场 API 字段
+    const total = d.plan_traffic || d.total_traffic || d.traffic || d.total;
+    const used = d.traffic_used || d.used || d.download;
+    const remain = d.remaining_traffic || d.remain || (total != null && used != null ? total - used : null);
+    html = `<div class="quota-remote">
+      <div class="kv"><span>套餐总量</span><b>${total != null ? fmtBytes(total) : "—"}</b></div>
+      <div class="kv"><span>已用</span><b>${used != null ? fmtBytes(used) : "—"}</b></div>
+      <div class="kv"><span>剩余</span><b class="is-peak">${remain != null ? fmtBytes(remain) : "—"}</b></div>
+      <div class="kv"><span>原始字段</span><b class="dim">${esc(Object.keys(d).slice(0, 12).join(", "))}</b></div>
+    </div>`;
+  } else {
+    html = `<p class="cover-note">订阅内容为节点列表（base64，${fmtBytes(r.bytes)}），未直接包含流量字段。</p>
+      ${r.hint ? `<p class="cover-note dim">${esc(r.hint)}</p>` : ""}`;
+  }
+  $("quota-sub-result").innerHTML = html;
+}
+
+/* 渲染一个简单表（Clash 视图用，沿用台账页列结构样式） */
+function simpleTable(cols, rows) {
+  if (!rows.length) return `<p class="cover-note">无数据</p>`;
+  const head = `<div class="table-row table-head">${cols.map((c) => `<span style="flex:${c.width || "1"}">${esc(c.title)}</span>`).join("")}</div>`;
+  const body = rows.map((r, i) => `<div class="table-row">${cols.map((c) => `<span style="flex:${c.width || "1"}">${c.render(r, i)}</span>`).join("")}</div>`).join("");
+  return `<div class="table">${head}${body}</div>`;
+}
+
+async function fetchClash(view) {
+  const v = view || state.clashView;
+  try {
+    if (v === "status") {
+      const j = await (await fetch("/api/clash/status")).json();
+      renderClashStatus(j);
+    } else if (v === "proxies") {
+      const j = await (await fetch("/api/clash/proxies")).json();
+      state.clashData = state.clashData || {};
+      state.clashData.proxies = j;
+      renderClashProxies(j);
+    } else if (v === "rules") {
+      const j = await (await fetch("/api/clash/rules")).json();
+      state.clashData = state.clashData || {};
+      state.clashData.rules = j;
+      renderClashRules(j);
+    } else if (v === "files") {
+      const j = await (await fetch("/api/clash/files")).json();
+      renderClashFiles(j);
+    } else if (v === "quota") {
+      const j = await (await fetch("/api/clash/quota")).json();
+      renderQuota(j);
+    }
+  } catch (e) {
+    // 单个视图失败不影响其他
+  }
+}
+
 /* ══════════════════════════ 数据拉取 ══════════════════════════ */
 
 async function fetchData() {
@@ -791,6 +1202,7 @@ function renderAll() {
   renderHosts(d);
   renderRoutes(d);
   renderEvents(d);
+  if (state.tab === "stats") renderStats(d);
   if (state.tab === "records") renderRecords();
 }
 
@@ -804,7 +1216,9 @@ function activateTab(name, updateHash) {
   const panel = $("panel-" + name);
   if (panel) panel.classList.remove("is-hidden");
   if (updateHash) syncUrl();
+  if (name === "stats" && state.data) renderStats(state.data);
   if (name === "records") fetchRecords();
+  if (name === "clash") fetchClash(state.clashView);
 }
 
 window.addEventListener("hashchange", () => {
@@ -820,6 +1234,17 @@ document.querySelectorAll("#chain-filter .seg-btn").forEach((btn) => {
     btn.classList.add("is-active");
     state.filter = btn.dataset.f;
     if (state.data) renderChain(state.data);
+  });
+});
+
+/* 统计页时间范围 */
+document.querySelectorAll("#stats-range .seg-btn").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll("#stats-range .seg-btn").forEach((b) => b.classList.remove("is-active"));
+    btn.classList.add("is-active");
+    const r = btn.dataset.r;
+    state.statsRange = r === "all" ? "all" : Number(r);
+    if (state.data) renderStats(state.data);
   });
 });
 
@@ -890,7 +1315,7 @@ document.addEventListener("click", (e) => {
   }
 });
 
-/* 快捷键：1-5 切换标签，/ 聚焦搜索，Esc 清空搜索 */
+/* 快捷键：1-7 切换标签，/ 聚焦搜索，Esc 清空搜索 */
 document.addEventListener("keydown", (e) => {
   const inField = e.target.matches("input, textarea, select");
   if (inField) {
@@ -902,7 +1327,7 @@ document.addEventListener("keydown", (e) => {
     }
     return;
   }
-  const idx = ["1", "2", "3", "4", "5"].indexOf(e.key);
+  const idx = ["1", "2", "3", "4", "5", "6", "7"].indexOf(e.key);
   if (idx >= 0) {
     activateTab(TABS[idx], true);
     return;
@@ -910,6 +1335,66 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "/") {
     e.preventDefault();
     ui.search.el.focus();
+  }
+});
+
+/* ══════════════════════════ Clash 交互 ══════════════════════════ */
+
+/* Clash 视图切换 */
+document.querySelectorAll("#clash-refresh .seg-btn").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll("#clash-refresh .seg-btn").forEach((b) => b.classList.remove("is-active"));
+    btn.classList.add("is-active");
+    state.clashView = btn.dataset.view;
+    document.querySelectorAll(".clash-view").forEach((v) => v.classList.add("is-hidden"));
+    const view = $("clash-view-" + state.clashView);
+    if (view) view.classList.remove("is-hidden");
+    fetchClash(state.clashView);
+  });
+});
+
+/* 代理节点搜索（本地过滤已缓存数据） */
+let clashProxyTimer = null;
+$("clash-proxy-search").addEventListener("input", () => {
+  clearTimeout(clashProxyTimer);
+  clashProxyTimer = setTimeout(() => {
+    const r = state.clashData && state.clashData.proxies;
+    if (r) renderClashProxies(r);
+  }, 150);
+});
+
+/* 规则搜索（本地过滤已缓存数据） */
+let clashRuleTimer = null;
+$("clash-rule-search").addEventListener("input", () => {
+  clearTimeout(clashRuleTimer);
+  clashRuleTimer = setTimeout(() => {
+    const r = state.clashData && state.clashData.rules;
+    if (r) renderClashRules(r);
+  }, 150);
+});
+
+/* 保存订阅地址并查询余额 */
+$("quota-sub-save").addEventListener("click", async () => {
+  const btn = $("quota-sub-save");
+  const url = $("quota-sub-url").value.trim();
+  const name = $("quota-sub-name").value.trim();
+  btn.disabled = true;
+  btn.textContent = "查询中…";
+  try {
+    const r = await fetch("/api/clash/subscription", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url, name }),
+    });
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
+    await fetchClash("quota");
+    toast.info(j.remote && j.remote.error ? "已保存，但拉取失败：" + j.remote.error : "已保存并查询");
+  } catch (e) {
+    alert("保存失败：" + e.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "保存并查询";
   }
 });
 

@@ -113,6 +113,143 @@
       </div>
     </div>
 
+    <!-- 统计 -->
+    <div class="rui-card panel is-hidden" id="panel-stats">
+      <div class="rui-card__header panel-head">
+        <div>
+          <h3 class="rui-card__title">统计概览</h3>
+          <p class="panel-desc">基于历史台账的时间趋势、进程/域名排行与出口规则分布。日期筛选仍在顶部；「全部日期」时统计近 30 天。</p>
+        </div>
+        <div class="seg" id="stats-range">
+          <button class="seg-btn is-active" data-r="7">近 7 天</button>
+          <button class="seg-btn" data-r="30">近 30 天</button>
+          <button class="seg-btn" data-r="all">全部</button>
+        </div>
+      </div>
+      <div class="rui-card__body panel-body stats-body">
+        <div class="stats-kpis" id="stats-kpis"></div>
+
+        <section class="stats-block">
+          <h4 class="stats-block-title">每日流量趋势</h4>
+          <div class="stats-chart" id="stats-daily"></div>
+        </section>
+
+        <section class="stats-block">
+          <h4 class="stats-block-title">今日分时段流量</h4>
+          <div class="stats-chart stats-chart--hours" id="stats-hours"></div>
+        </section>
+
+        <div class="stats-grid">
+          <section class="stats-block">
+            <h4 class="stats-block-title">进程排行</h4>
+            <div id="stats-procs"></div>
+          </section>
+          <section class="stats-block">
+            <h4 class="stats-block-title">域名排行</h4>
+            <div id="stats-hosts"></div>
+          </section>
+        </div>
+
+        <div class="stats-grid">
+          <section class="stats-block">
+            <h4 class="stats-block-title">出口分布</h4>
+            <div id="stats-proxies"></div>
+          </section>
+          <section class="stats-block">
+            <h4 class="stats-block-title">规则分布</h4>
+            <div id="stats-rules"></div>
+          </section>
+        </div>
+      </div>
+    </div>
+
+    <!-- Clash Verge -->
+    <div class="rui-card panel is-hidden" id="panel-clash">
+      <div class="rui-card__header panel-head">
+        <div>
+          <h3 class="rui-card__title">Clash Verge 状态</h3>
+          <p class="panel-desc">内核运行状态、代理组与节点、分流规则，以及配置文件查看。点节点组可展开全部候选。</p>
+        </div>
+        <div class="seg" id="clash-refresh">
+          <button class="seg-btn is-active" data-view="status">状态</button>
+          <button class="seg-btn" data-view="proxies">代理</button>
+          <button class="seg-btn" data-view="rules">规则</button>
+          <button class="seg-btn" data-view="files">配置文件</button>
+          <button class="seg-btn" data-view="quota">流量余额</button>
+        </div>
+      </div>
+      <div class="rui-card__body panel-body clash-body">
+
+        <div class="clash-view" id="clash-view-status">
+          <div class="clash-kpis" id="clash-kpis"></div>
+          <div class="clash-grid">
+            <section class="stats-block">
+              <h4 class="stats-block-title">内核与端口</h4>
+              <div id="clash-config"></div>
+            </section>
+            <section class="stats-block">
+              <h4 class="stats-block-title">TUN 状态</h4>
+              <div id="clash-tun"></div>
+            </section>
+          </div>
+          <section class="stats-block">
+            <h4 class="stats-block-title">代理组</h4>
+            <div id="clash-groups"></div>
+          </section>
+        </div>
+
+        <div class="clash-view is-hidden" id="clash-view-proxies">
+          <div class="clash-toolbar">
+            <input type="text" class="clash-search" id="clash-proxy-search" placeholder="搜索节点名 / 类型…" autocomplete="off">
+            <span class="clash-count" id="clash-proxy-count"></span>
+          </div>
+          <div id="clash-proxy-groups"></div>
+          <section class="stats-block">
+            <h4 class="stats-block-title">全部节点 <small id="clash-node-count"></small></h4>
+            <div class="table-wrap" id="clash-nodes"></div>
+          </section>
+        </div>
+
+        <div class="clash-view is-hidden" id="clash-view-rules">
+          <div class="clash-toolbar">
+            <input type="text" class="clash-search" id="clash-rule-search" placeholder="搜索规则类型 / 内容 / 出口…" autocomplete="off">
+            <span class="clash-count" id="clash-rule-count"></span>
+          </div>
+          <div class="table-wrap" id="clash-rules"></div>
+        </div>
+
+        <div class="clash-view is-hidden" id="clash-view-files">
+          <div class="clash-files-layout">
+            <div class="clash-file-list" id="clash-file-list"></div>
+            <div class="clash-file-view">
+              <div class="clash-file-head" id="clash-file-head"></div>
+              <pre class="clash-file-content" id="clash-file-content">选择左侧配置文件查看内容</pre>
+            </div>
+          </div>
+        </div>
+
+        <div class="clash-view is-hidden" id="clash-view-quota">
+          <div class="clash-kpis" id="quota-kpis"></div>
+          <section class="stats-block">
+            <h4 class="stats-block-title">本机代理流量消耗</h4>
+            <p class="panel-desc">来自台账数据库，按天聚合的真实消耗（含直连与代理）。</p>
+            <div class="table-wrap" id="quota-local"></div>
+          </section>
+          <section class="stats-block">
+            <h4 class="stats-block-title">机场订阅余额</h4>
+            <p class="panel-desc">配置订阅地址后从服务商拉取剩余流量。地址仅保存在本机，不会上传。</p>
+            <div class="quota-sub-form">
+              <input type="text" class="clash-search" id="quota-sub-url" placeholder="https://…/api/v1/user/… 或订阅链接">
+              <input type="text" class="clash-search" id="quota-sub-name" placeholder="备注名（可选）" style="max-width:160px">
+              <button class="rui-btn rui-btn--primary rui-btn--sm" id="quota-sub-save">保存并查询</button>
+            </div>
+            <div id="quota-sub-result"></div>
+          </section>
+        </div>
+
+      </div>
+    </div>
+
     <!-- 台账 -->
     <div class="rui-card panel is-hidden" id="panel-records">
       <div class="rui-card__header panel-head">
