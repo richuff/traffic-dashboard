@@ -34,6 +34,7 @@ const NAV_GROUPS = [
     title: "管理",
     items: [
       { value: "clash", label: "Clash 管理", icon: "settings", key: "6", badgeId: "nav-clash-badge" },
+      { value: "capture", label: "抓包", icon: "radar", key: "8" },
     ],
   },
 ];

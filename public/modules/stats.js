@@ -65,6 +65,10 @@ export function renderStats(s) {
       ? `当前已按顶部日期锁定为单日（${s.day}）；点击右侧区间按钮可切回跨天统计。`
       : `基于历史台账的跨天时间趋势、热力图、进程/域名排行与出口分布（当前范围：${s.hourLabel}）。`;
   }
+  // 单日视图下区间按钮不亮，避免“近 7 天”与单日数据矛盾
+  document.querySelectorAll("#stats-range .seg-btn").forEach((b) => {
+    b.classList.toggle("is-active", !isSingleDay && String(s.range) === b.dataset.r);
+  });
   const hourTitle = $("stats-hours-title");
   if (hourTitle) {
     hourTitle.textContent = isSingleDay ? `${s.day} 分时段流量` : `${s.hourLabel}汇总分时段流量`;

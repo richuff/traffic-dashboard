@@ -10,10 +10,18 @@ import { createDrawer, createButton } from "/vendor/richuff-ui/vanilla/index.js"
 import { esc, fmtBytes, fmtDate, fmtTime, isAbortError, isDirect, splitNodeLabel } from "../utils/format.js";
 import { showEmpty, showError, showLoading } from "../utils/feedback.js";
 import { renderBarChart, renderDonutChart, renderLineChart, renderRankList } from "../utils/charts.js";
-import { fetchInspectApi } from "../api.js";
+import { renderTable } from "../utils/table.js";
+import { fetchInspectApi, fetchConnsApi } from "../api.js";
 import { state } from "../state.js";
 
 let activeDrawer = null;
+
+/* 实时连接明细的轮询句柄 */
+let connPollTimer = 0;
+let connUI = null;
+let connProc = "";
+let connHost = "";
+let connDay = "";
 
 function sec(title, extra = "") {
   const el = document.createElement("section");
@@ -94,6 +102,170 @@ function renderAlerts(body, alerts) {
   body.appendChild(s);
 }
 
+function fmtDuration(ms) {
+  if (!Number.isFinite(ms) || ms < 0) return "—";
+  const s = Math.floor(ms / 1000);
+  if (s < 60) return s + "s";
+  const m = Math.floor(s / 60);
+  if (m < 60) return m + "m";
+  const h = Math.floor(m / 60);
+  if (h < 24) return h + "h" + (m % 60 ? (m % 60) + "m" : "");
+  return Math.floor(h / 24) + "d" + (h % 24 ? (h % 24) + "h" : "");
+}
+
+/* ── 连接明细：实时（存活）+ 历史（conn_log 最近 7 天） ── */
+
+function targetCell(r) {
+  const host = r.host || r.destIP || "(未知)";
+  const ep = [r.destIP, r.destPort].filter(Boolean).join(":");
+  const sub = ep && ep !== host ? `<span class="inspect-conns-ep">${esc(ep)}</span>` : "";
+  return { html: `${esc(host)}${sub}` };
+}
+
+function renderLiveRows(ui, data) {
+  const rows = (data && data.live) || [];
+  ui.extra.textContent = `实时 · ${rows.length} 条活跃连接 · 3s 刷新`;
+
+  const paths = [...new Set(rows.map((r) => r.procPath).filter(Boolean))];
+  ui.meta.textContent = paths.length ? "进程路径：" + paths.slice(0, 2).join("；") : "";
+  ui.meta.title = paths.join("\n");
+
+  if (!rows.length) {
+    showEmpty(ui.tableHost, "该组合当前没有活跃连接。", "wifi-off");
+    return;
+  }
+
+  const now = Date.now();
+  renderTable(ui.tableHost, {
+    compact: true,
+    columns: [
+      { title: "目标", render: targetCell, titleOf: (r) => [r.host, r.destIP, r.destPort].filter(Boolean).join(" ") },
+      { title: "协议", render: (r) => [r.network, r.type].filter(Boolean).join("/") || "—" },
+      {
+        title: "出口",
+        render: (r) => (isDirect(r.proxy) ? "直连" : splitNodeLabel(r.proxy).main),
+        titleOf: (r) => (r.chains && r.chains.length ? r.chains.join(" ⇐ ") : r.proxy),
+      },
+      {
+        title: "命中规则",
+        render: (r) => r.rule + (r.rulePayload ? ` (${r.rulePayload})` : ""),
+        titleOf: (r) => r.rule + (r.rulePayload ? ` ${r.rulePayload}` : ""),
+      },
+      { title: "上行", align: "right", render: (r) => fmtBytes(r.up) },
+      { title: "下行", align: "right", render: (r) => fmtBytes(r.down) },
+      { title: "持续", align: "right", render: (r) => fmtDuration(now - (Date.parse(r.start) || now)) },
+    ],
+    rows,
+  });
+}
+
+function renderHistoryRows(ui, data) {
+  const rows = (data && data.history) || [];
+  ui.extra.textContent = `${rows.length} 条 · 最近 7 天`;
+  if (!rows.length) {
+    showEmpty(ui.tableHost, "最近 7 天没有该组合的连接明细（只记录传输过数据的连接）。", "wifi-off");
+    return;
+  }
+  renderTable(ui.tableHost, {
+    compact: true,
+    columns: [
+      {
+        title: "开始",
+        width: "112px",
+        render: (r) => ({ html: `<span class="cell-mono dim">${r.start ? fmtDate(r.start) + " " + fmtTime(r.start) : "—"}</span>` }),
+      },
+      { title: "目标", render: targetCell, titleOf: (r) => [r.host, r.destIP, r.destPort].filter(Boolean).join(" ") },
+      { title: "协议", width: "92px", render: (r) => [r.network, r.type].filter(Boolean).join("/") || "—" },
+      {
+        title: "出口",
+        width: "120px",
+        render: (r) => (isDirect(r.proxy) ? "直连" : splitNodeLabel(r.proxy).main),
+        titleOf: (r) => (r.chains && r.chains.length ? r.chains.join(" ⇐ ") : r.proxy),
+      },
+      {
+        title: "命中规则",
+        width: "140px",
+        render: (r) => r.rule + (r.rulePayload ? ` (${r.rulePayload})` : ""),
+        titleOf: (r) => r.rule + (r.rulePayload ? ` ${r.rulePayload}` : ""),
+      },
+      { title: "上行", align: "right", width: "70px", render: (r) => fmtBytes(r.up) },
+      { title: "下行", align: "right", width: "70px", render: (r) => fmtBytes(r.down) },
+      {
+        title: "持续",
+        align: "right",
+        width: "64px",
+        render: (r) => fmtDuration((r.lastSeen || 0) - (r.start || 0)),
+      },
+    ],
+    rows,
+  });
+}
+
+async function refreshConnsOnce() {
+  if (!connUI) return;
+  try {
+    const res = await fetchConnsApi({ proc: connProc, host: connHost, day: connDay });
+    if (res.skipped || res.aborted || !connUI) return;
+    renderLiveRows(connUI.live, res.data);
+    renderHistoryRows(connUI.history, res.data);
+  } catch {
+    /* 明细刷新失败不打断排查 */
+  }
+}
+
+function stopConnsPolling() {
+  if (connPollTimer) clearInterval(connPollTimer);
+  connPollTimer = 0;
+  connUI = null;
+}
+
+function makeSubSection(title, extraText, noteText, body) {
+  const s = sec(title);
+  const extra = document.createElement("span");
+  extra.className = "inspect-sec__extra";
+  extra.textContent = extraText;
+  s.querySelector(".stats-block-title").appendChild(extra);
+
+  const meta = document.createElement("div");
+  meta.className = "inspect-conns-meta";
+  s.appendChild(meta);
+
+  const tableHost = document.createElement("div");
+  tableHost.className = "table-wrap";
+  s.appendChild(tableHost);
+
+  if (noteText) {
+    const note = document.createElement("p");
+    note.className = "panel-desc";
+    note.textContent = noteText;
+    s.appendChild(note);
+  }
+  body.appendChild(s);
+  showLoading(tableHost, 3);
+  return { extra, meta, tableHost };
+}
+
+function startConnsPolling(body, proc, host, day) {
+  const live = makeSubSection(
+    "活跃连接明细", "实时 · 3s 刷新",
+    "仅对此刻仍存活的连接可见；Clash 只提供连接元数据（目标、端口、命中规则、收发字节），HTTPS 内容端到端加密，看不到报文正文。",
+    body
+  );
+  const history = makeSubSection(
+    "历史连接明细", "最近 7 天",
+    "连接关闭后仍可回看具体连到了哪里、传了多少；连接元数据来自内核，不含报文正文。",
+    body
+  );
+
+  stopConnsPolling();
+  connUI = { live, history };
+  connProc = proc;
+  connHost = host;
+  connDay = day || "";
+  refreshConnsOnce();
+  connPollTimer = setInterval(refreshConnsOnce, 3000);
+}
+
 function renderContent(body, data) {
   body.innerHTML = "";
   renderKpis(body, data.overview || {});
@@ -108,6 +280,8 @@ function renderContent(body, data) {
     `下行 / 上行 ${o.down ? ((o.down / Math.max(1, o.up + o.down)) * 100).toFixed(0) : 0}% / ${o.up ? ((o.up / Math.max(1, o.up + o.down)) * 100).toFixed(0) : 0}%。` +
     `下面按出口、规则、网络和天数拆解，并给出最近 48 小时的分钟级曲线。`;
   body.appendChild(hint);
+
+  startConnsPolling(body, data.proc, data.host, data.day);
 
   renderBreakdown(body, "出口分布", data.byExit, (r) => (isDirect(r.name) ? (r.name === "REJECT" ? "REJECT" : "直连") : splitNodeLabel(r.name).main), "donut");
   renderBreakdown(body, "命中规则", data.byRule, (r) => r.name);
@@ -195,7 +369,10 @@ export function openInspect(proc, host, scopeDay = "") {
     title: `${proc} → ${host}`,
     placement: "right",
     content: body,
-    onClose: () => { activeDrawer = null; },
+    onClose: () => {
+      stopConnsPolling();
+      activeDrawer = null;
+    },
   });
   activeDrawer.open();
   load(content, proc, host, currentDay);

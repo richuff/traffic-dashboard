@@ -17,6 +17,7 @@ import { renderRoutes } from "./modules/routes.js";
 import { fetchStats, initStats, renderStats } from "./modules/stats.js";
 import { fetchRecords, renderRecords } from "./modules/records.js";
 import { openInspect } from "./modules/inspect.js";
+import { initCapture, loadCapture } from "./modules/capture.js";
 import { initExport } from "./modules/export.js";
 import {
   fetchClash, initClash, openNodeDetail, syncClashViewUi, toggleClashGroup,
@@ -121,6 +122,8 @@ function activateTab(name, updateHash, { skipFetch = false } = {}) {
   } else if (tab === "clash") {
     syncClashViewUi();
     if (!skipFetch) fetchClash(state.clashView);
+  } else if (tab === "capture") {
+    if (!skipFetch) loadCapture({ priority: true });
   } else if (state.data) {
     renderActiveTab();
   }
@@ -151,6 +154,8 @@ function pollScheduler() {
     } else if ((state.clashView === "proxies" || state.clashView === "rules") && pollTick % 3 === 0) {
       fetchClash(state.clashView, { silent: true });
     }
+  } else if (state.tab === "capture" && pollTick % 2 === 0) {
+    loadCapture({ priority: false, silent: true });
   }
 }
 
@@ -280,8 +285,9 @@ bus.on("url:sync", syncUrl);
 bus.on("data:refresh", (opts) => refresh(opts));
 bus.on("filters:reset", resetFilters);
 bus.on("stats:range-change", () => {
-  if (state.day && state.day !== "all") {
-    setState({ day: "" });
+  // 区间按钮是跨天视图：顶部日期切到「全部日期」，由 statsRange 决定窗口
+  if (state.day !== "all") {
+    setState({ day: "all" });
     syncFilterInputs();
     syncFilterControls();
     syncUrl();
@@ -301,6 +307,7 @@ initHosts();
 initStats();
 initExport();
 initClash();
+initCapture();
 initTooltip();
 
 activateTab(readUrl(), false);

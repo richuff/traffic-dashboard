@@ -334,44 +334,49 @@
         <div class="clash-view is-hidden" id="clash-view-quota">
           <div class="clash-kpis" id="quota-kpis"></div>
           <section class="stats-block">
-            <h4 class="stats-block-title">流量预算 <small>本机台账实测消耗；超阈值时进度条变色提醒</small></h4>
-            <div class="budget-box" id="budget-box"></div>
-            <div class="quota-sub-form budget-form">
-              <label class="budget-field">
-                <span>日配额</span>
-                <input type="number" class="clash-search" id="budget-day" min="0" step="1" placeholder="0 = 不限制" autocomplete="off">
-                <em>GB</em>
-              </label>
-              <label class="budget-field">
-                <span>月配额</span>
-                <input type="number" class="clash-search" id="budget-month" min="0" step="1" placeholder="0 = 不限制" autocomplete="off">
-                <em>GB</em>
-              </label>
-              <label class="budget-field budget-field--narrow">
-                <span>告警阈值</span>
-                <input type="number" class="clash-search" id="budget-warn" min="1" max="100" step="1" placeholder="80" autocomplete="off">
-                <em>%</em>
-              </label>
-              <button type="button" class="rui-btn rui-btn--primary rui-btn--sm" id="budget-save">保存预算</button>
+            <div class="stats-block-head">
+              <h4 class="stats-block-title">流量预算 <small>本机代理流量实测消耗；超阈值时进度条变色提醒</small></h4>
+              <button type="button" class="rui-btn rui-btn--ghost rui-btn--sm" id="budget-config">设置预算</button>
             </div>
+            <div class="budget-box" id="budget-box"></div>
           </section>
           <section class="stats-block">
             <h4 class="stats-block-title">本机代理流量消耗</h4>
-            <p class="panel-desc">来自台账数据库，按天聚合的真实消耗（含直连与代理）。</p>
+            <p class="panel-desc">来自台账数据库，按天聚合的代理流量消耗（不含直连 / 拦截）。</p>
             <div class="table-wrap" id="quota-local"></div>
           </section>
           <section class="stats-block">
-            <h4 class="stats-block-title">机场订阅余额</h4>
-            <p class="panel-desc">配置订阅地址后从服务商拉取剩余流量（支持标准 subscription-userinfo 响应头与 JSON 接口）。地址仅保存在本机，不会上传。</p>
-            <div class="quota-sub-form">
-              <input type="text" class="clash-search" id="quota-sub-url" placeholder="https://…/api/v1/user/… 或订阅链接" autocomplete="off">
-              <input type="text" class="clash-search" id="quota-sub-name" placeholder="备注名（可选）" style="max-width:160px" autocomplete="off">
-              <button type="button" class="rui-btn rui-btn--primary rui-btn--sm" id="quota-sub-save">保存并查询</button>
+            <div class="stats-block-head">
+              <h4 class="stats-block-title">机场订阅余额</h4>
+              <button type="button" class="rui-btn rui-btn--ghost rui-btn--sm" id="quota-sub-config">配置订阅</button>
             </div>
+            <p class="panel-desc">从服务商拉取剩余流量（支持 subscription-userinfo 响应头与 JSON 接口），地址仅保存在本机。</p>
             <div id="quota-sub-result"></div>
           </section>
         </div>
 
+      </div>
+    </div>
+
+    <!-- 抓包 -->
+    <div class="rui-card panel is-hidden" id="panel-capture">
+      <div class="rui-card__header panel-head">
+        <div>
+          <h2 class="rui-card__title">内容抓包</h2>
+          <p class="panel-desc">通过本机 mitmproxy 解密 HTTPS，查看请求 / 响应正文与头部。仅捕获走系统代理的流量，排障结束请点「停止抓包」。</p>
+        </div>
+      </div>
+      <div class="rui-card__body panel-body">
+        <div class="capture-status" id="capture-status"></div>
+        <div class="clash-toolbar">
+          <input type="text" class="clash-search" id="capture-search" placeholder="搜索域名 / 路径 / 进程…" autocomplete="off">
+          <span class="capture-filter" id="capture-method"></span>
+          <span class="capture-filter" id="capture-status-sel"></span>
+          <span class="clash-count" id="capture-count"></span>
+          <a class="rui-btn rui-btn--ghost rui-btn--sm" href="/api/capture/har?limit=500" download>导出 HAR</a>
+        </div>
+        <div class="table-wrap" id="capture-flows"></div>
+        <div class="capture-more"><button type="button" class="rui-btn rui-btn--ghost rui-btn--sm" data-capture-action="more" hidden>加载更多</button></div>
       </div>
     </div>
 

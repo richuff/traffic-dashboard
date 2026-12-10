@@ -1,6 +1,6 @@
 "use strict";
 
-export const TABS = ["chain", "procs", "hosts", "routes", "stats", "clash", "records"];
+export const TABS = ["chain", "procs", "hosts", "routes", "stats", "clash", "records", "capture"];
 export const CLASH_VIEWS = ["status", "proxies", "rules", "files", "quota"];
 export const THEME_KEY = "traffic-ledger-theme";
 
@@ -22,6 +22,7 @@ export const state = {
   clashFileLines: [],
   clashFileFilter: "",
   clashFileVisibleIdx: null,
+  clashFileWrap: true,
   clashExpandedGroups: new Set(),
   clashProxyView: "grouped",   // "grouped" | "flat"
   clashProxySort: "default",   // "default" | "delay-asc" | "delay-desc" | "name"

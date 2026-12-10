@@ -8,6 +8,9 @@
 const fs = require("fs");
 const path = require("path");
 const http = require("http");
+const os = require("os");
+const crypto = require("crypto");
+const { spawn, execFile } = require("child_process");
 const { DatabaseSync } = require("node:sqlite");
 
 const PORT = Number(process.env.PORT || 7900);
@@ -89,7 +92,72 @@ db.exec(`
     up   INTEGER NOT NULL DEFAULT 0,
     down INTEGER NOT NULL DEFAULT 0
   );
+
+  -- 每条连接的元数据明细（目标 IP:端口、协议、规则、链路、收发字节）。
+  -- 台账只聚合到 (进程, 域名)，排查时经常需要看具体连到了哪里；
+  -- 这里保留最近 7 天，供排查抽屉的「历史连接明细」使用（不含报文正文）。
+  CREATE TABLE IF NOT EXISTS conn_log (
+    id          TEXT PRIMARY KEY,
+    day         TEXT NOT NULL,
+    proc        TEXT,
+    proc_path   TEXT,
+    host        TEXT,
+    dest_ip     TEXT,
+    dest_port   TEXT,
+    network     TEXT,
+    type        TEXT,
+    proxy       TEXT,
+    chains      TEXT,
+    rule        TEXT,
+    rule_payload TEXT,
+    start       INTEGER,
+    first_seen  INTEGER,
+    last_seen   INTEGER,
+    up          INTEGER NOT NULL DEFAULT 0,
+    down        INTEGER NOT NULL DEFAULT 0
+  );
+  CREATE INDEX IF NOT EXISTS idx_cl_day ON conn_log(day);
+  CREATE INDEX IF NOT EXISTS idx_cl_proc_host ON conn_log(proc, host);
+
+  -- mitmproxy 解密后的 HTTP 流（请求/响应摘要与正文预览），仅本机保存
+  CREATE TABLE IF NOT EXISTS capture_flow (
+    id           TEXT PRIMARY KEY,
+    ts           INTEGER NOT NULL,
+    method       TEXT,
+    scheme       TEXT,
+    host         TEXT,
+    port         TEXT,
+    path         TEXT,
+    url          TEXT,
+    status       INTEGER,
+    content_type TEXT,
+    req_size     INTEGER,
+    resp_size    INTEGER,
+    duration     REAL,
+    client       TEXT,
+    req_headers  TEXT,
+    resp_headers TEXT,
+    req_body     TEXT,
+    resp_body    TEXT,
+    body_encoding TEXT,
+    body_truncated INTEGER
+  );
+  CREATE INDEX IF NOT EXISTS idx_cf_ts ON capture_flow(ts);
+  CREATE INDEX IF NOT EXISTS idx_cf_host ON capture_flow(host);
 `);
+
+// 旧库补列：进程归因与完整正文标记
+{
+  const cols = db.prepare("PRAGMA table_info(capture_flow)").all().map((c) => c.name);
+  for (const [col, ddl] of [
+    ["proc", "TEXT"],
+    ["proc_path", "TEXT"],
+    ["req_body_full", "INTEGER NOT NULL DEFAULT 0"],
+    ["resp_body_full", "INTEGER NOT NULL DEFAULT 0"],
+  ]) {
+    if (!cols.includes(col)) db.exec(`ALTER TABLE capture_flow ADD COLUMN ${col} ${ddl}`);
+  }
+}
 
 const stUpsertTraffic = db.prepare(`
   INSERT INTO traffic_daily (day,proc,host,proxy,rule,rule_payload,network,up,down,hits,first_seen,last_seen)
@@ -127,6 +195,20 @@ const stUpsertMinuteAgg = db.prepare(`
 const stUpsertKernelDay = db.prepare(`
   INSERT INTO kernel_day (day, up, down) VALUES (?,?,?)
   ON CONFLICT(day) DO UPDATE SET up = up + excluded.up, down = down + excluded.down
+`);
+
+const stUpsertConnLog = db.prepare(`
+  INSERT INTO conn_log (id, day, proc, proc_path, host, dest_ip, dest_port, network, type,
+                        proxy, chains, rule, rule_payload, start, first_seen, last_seen, up, down)
+  VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+  ON CONFLICT(id) DO UPDATE SET
+    last_seen = excluded.last_seen,
+    up = excluded.up,
+    down = excluded.down,
+    proxy = excluded.proxy,
+    chains = excluded.chains,
+    rule = excluded.rule,
+    rule_payload = excluded.rule_payload
 `);
 
 function logEvent(kind, message, detail) {
@@ -468,13 +550,19 @@ function normalizeConn(c) {
   return {
     id: c.id,
     proc: m.process || "(系统)",
+    procPath: m.processPath || "",
     host,
     proxy,
+    chains: Array.isArray(c.chains) ? c.chains.slice() : [],
     rule: c.rule || "Match",
     rulePayload: c.rulePayload || "",
     network: m.network || "tcp",
+    type: m.type || "",
     sourceIP: m.sourceIP || "",
     destIP: m.destinationIP || m.remoteDestination || "",
+    destPort: m.destinationPort || "",
+    sniffHost: m.sniffHost || "",
+    inbound: m.inboundName || "",
     start: c.start,
     up: c.upload || 0,
     down: c.download || 0,
@@ -576,6 +664,15 @@ async function poll() {
         // 字节没变化的连接不必重复落盘，降低高频轮询的写放大
         if (!prev || prev.up !== c.up || prev.down !== c.down) {
           stSaveSeen.run(c.id, c.up, c.down, now);
+          // 保留连接级明细（仅记录真正传输过数据的连接），供排查抽屉回看具体目标
+          if (c.up || c.down) {
+            stUpsertConnLog.run(
+              c.id, day, c.proc, c.procPath, c.host, c.destIP, String(c.destPort || ""),
+              c.network, c.type, c.proxy, JSON.stringify(c.chains || []),
+              c.rule, c.rulePayload, c.start ? (Date.parse(c.start) || now) : now,
+              now, now, c.up, c.down
+            );
+          }
         }
         if (dUp === 0 && dDown === 0) continue;
 
@@ -631,6 +728,20 @@ async function poll() {
     if (now - lastAggPrune > 86400000) {
       lastAggPrune = now;
       try { db.prepare("DELETE FROM minute_agg WHERE minute < ?").run(Math.floor(now / 60000) - 2880); } catch { /* ignore */ }
+      // 连接明细保留 7 天
+      try { db.prepare("DELETE FROM conn_log WHERE last_seen < ?").run(now - 7 * 86400000); } catch { /* ignore */ }
+      // 抓包结果保留 2 天，且最多 3000 条
+      try {
+        db.prepare("DELETE FROM capture_flow WHERE ts < ?").run(now - 2 * 86400000);
+        db.prepare("DELETE FROM capture_flow WHERE id NOT IN (SELECT id FROM capture_flow ORDER BY ts DESC LIMIT 3000)").run();
+        // 同步清理超过 2 天的完整正文文件
+        if (fs.existsSync(CAPTURE_BODIES)) {
+          for (const name of fs.readdirSync(CAPTURE_BODIES)) {
+            const file = path.join(CAPTURE_BODIES, name);
+            try { if (now - fs.statSync(file).mtimeMs > 2 * 86400000) fs.unlinkSync(file); } catch { /* ignore */ }
+          }
+        }
+      } catch { /* ignore */ }
       // 顺带清掉过期的告警冷却键
       for (const [k, t] of alertCooldown) {
         if (now - t > ALERT_COOLDOWN_MS * 6) alertCooldown.delete(k);
@@ -753,9 +864,16 @@ function buildSnapshot(day, opts = {}) {
     .prepare(`SELECT ts, kind, message FROM events ORDER BY ts DESC LIMIT 60`)
     .all();
 
+  // 供筛选下拉使用：日期列表保留全部日期，但每日字节数跟随当前搜索/出口/规则筛选，
+// 与选中该日期后统计页显示的总量保持一致，避免「下拉写 4 GB、统计只有 200 MB」。
+  const labelScope = buildTrafficWhere({ day: "all", q: opts.q, exit: opts.exit, ruleType: opts.ruleType }, true);
+  const labelWhere = labelScope.whereSql ? labelScope.whereSql.replace(/^WHERE /, "") : "1=1";
   const days = db
-    .prepare(`SELECT day, SUM(up) AS up, SUM(down) AS down FROM traffic_daily GROUP BY day ORDER BY day DESC LIMIT 60`)
-    .all();
+    .prepare(`SELECT d.day, COALESCE(SUM(t.up),0) AS up, COALESCE(SUM(t.down),0) AS down
+              FROM (SELECT DISTINCT day FROM traffic_daily) d
+              LEFT JOIN traffic_daily t ON t.day = d.day AND (${labelWhere})
+              GROUP BY d.day ORDER BY d.day DESC LIMIT 60`)
+    .all(...labelScope.args);
 
   // 内核当日记的累计字节（跨多次重启累加），用于「今日内核总量」展示
   const kd = isAllDays
@@ -910,17 +1028,565 @@ function buildInspect({ proc, host, day }) {
   return { proc, host, day: scopedDay || "all", overview, byExit, byRule, byNetwork, byDay, minutes, alerts };
 }
 
+/**
+ * 某个 (进程, 域名) 组合的连接明细。
+ * live：内核 /connections 的实时快照，能看目标 IP:端口、协议、规则、链路与收发字节；
+ * history：从 conn_log 读最近 7 天的连接元数据（连接关闭后仍可回看）。
+ * 注意：只有连接元数据，TLS 负载端到端加密，拿不到报文正文。
+ */
+function buildConns({ proc, host, day, limit }) {
+  const cap = Math.min(Number(limit) || 100, 300);
+  const match = (c) => (!proc || c.proc === proc) && (!host || c.host === host);
+
+  const live = (state.conns || [])
+    .filter(match)
+    .sort((a, b) => ((b.up + b.down) - (a.up + a.down)))
+    .slice(0, cap);
+
+  const w = [];
+  const a = [];
+  if (proc) { w.push("proc = ?"); a.push(proc); }
+  if (host) { w.push("host = ?"); a.push(host); }
+  if (day && day !== "all") { w.push("day = ?"); a.push(day); }
+  const history = db.prepare(
+    `SELECT id, day, proc, proc_path AS procPath, host, dest_ip AS destIP, dest_port AS destPort,
+            network, type, proxy, chains, rule, rule_payload AS rulePayload,
+            start, first_seen AS firstSeen, last_seen AS lastSeen, up, down
+     FROM conn_log ${w.length ? "WHERE " + w.join(" AND ") : ""}
+     ORDER BY last_seen DESC LIMIT ?`
+  ).all(...a, cap).map((r) => {
+    let chains = [];
+    try { chains = JSON.parse(r.chains || "[]"); } catch { /* ignore */ }
+    return { ...r, chains };
+  });
+
+  return { live, history, liveTotal: live.length, historyTotal: history.length };
+}
+
+/* ══════════════════════════ 内容抓包（mitmproxy） ══════════════════════════
+ * 目标：把「具体在传什么」从连接元数据推进到 HTTP 请求/响应正文。
+ * 做法：本机起一个 mitmproxy（127.0.0.1:8899）做 MITM，addon 脚本把解密后的
+ *       请求/响应摘要与正文预览 POST 回本服务；抓包时可选地把系统代理指到这里。
+ * 限制：只有走系统代理的流量会被捕获；HTTPS 需信任 mitmproxy 根证书；
+ *       做了证书固定（pinning）的应用无法解密。
+ */
+
+const CAPTURE_DIR = path.join(ROOT, "capture");
+const CAPTURE_CONF = path.join(CAPTURE_DIR, "confdir");
+const CAPTURE_ADDON = path.join(CAPTURE_DIR, "mitm_addon.py");
+const CAPTURE_VENV = path.join(CAPTURE_DIR, "venv");
+const CAPTURE_VENV_PY = path.join(CAPTURE_VENV, "Scripts", "python.exe");
+const CAPTURE_VENV_MITM = path.join(CAPTURE_VENV, "Scripts", "mitmdump.exe");
+const CAPTURE_SITE_PACKAGES = path.join(CAPTURE_VENV, "Lib", "site-packages");
+const CAPTURE_PORT = Number(process.env.CAPTURE_PORT || 8899);
+const CAPTURE_TOKEN = crypto.randomBytes(12).toString("hex");
+const CAPTURE_CERT = path.join(CAPTURE_CONF, "mitmproxy-ca-cert.cer");
+const CAPTURE_BODIES = path.join(CAPTURE_DIR, "bodies");
+const PROXY_REG = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings";
+const PROXY_BACKUP_FILE = path.join(CAPTURE_DIR, "proxy-backup.json");
+const CERT_MARK_FILE = path.join(CAPTURE_DIR, "cert-installed.json");
+
+const capture = {
+  child: null,
+  running: false,
+  startedAt: 0,
+  python: "",
+  mitmdump: "",
+  version: "",
+  install: { running: false, done: false, error: "", log: "" },
+  proxy: { enabled: false, prev: null },
+  log: [],
+  checkAt: 0,
+};
+
+function captureLog(line) {
+  const text = String(line || "").trim();
+  if (!text) return;
+  for (const l of text.split(/\r?\n/)) {
+    if (!l.trim()) continue;
+    capture.log.push(`${new Date().toLocaleTimeString("zh-CN", { hour12: false })} ${l}`);
+  }
+  if (capture.log.length > 200) capture.log.splice(0, capture.log.length - 200);
+}
+
+function execP(cmd, args, opts = {}) {
+  return new Promise((resolve, reject) => {
+    execFile(cmd, args, {
+      windowsHide: true,
+      timeout: opts.timeout || 15000,
+      maxBuffer: 8 * 1024 * 1024,
+    }, (err, stdout, stderr) => {
+      if (err) {
+        err.stdout = String(stdout || "");
+        err.stderr = String(stderr || "");
+        return reject(err);
+      }
+      resolve(String(stdout || "").trim());
+    });
+  });
+}
+
+let pyCache = null;
+async function resolvePython() {
+  if (pyCache) return pyCache;
+  const candidates = [];
+  if (process.env.TL_PYTHON) candidates.push(process.env.TL_PYTHON);
+  candidates.push("py", "python");
+  for (const cmd of candidates) {
+    const pre = cmd === "py" ? ["-3"] : [];
+    try {
+      const out = await execP(cmd, [...pre, "-c", "import sys;print(sys.executable)"], { timeout: 8000 });
+      if (out && fs.existsSync(out)) {
+        pyCache = { exe: out, pre };
+        return pyCache;
+      }
+    } catch { /* 试下一个 */ }
+  }
+  pyCache = { exe: "", pre: [] };
+  return pyCache;
+}
+
+let mitmCache = { at: 0, path: "" };
+async function resolveMitmdump(force = false) {
+  if (!force && Date.now() - mitmCache.at < 60000) return mitmCache.path;
+  let found = "";
+  let version = "";
+  // 优先使用抓包专用的 venv（不与系统 Python 里的依赖互相污染）
+  if (fs.existsSync(CAPTURE_VENV_MITM)) {
+    found = CAPTURE_VENV_MITM;
+    try {
+      version = await execP(CAPTURE_VENV_PY,
+        ["-c", "import importlib.metadata as m;print(m.version('mitmproxy'))"], { timeout: 15000 });
+    } catch { /* ignore */ }
+  } else {
+    const py = await resolvePython();
+    if (py.exe) {
+      try {
+        version = await execP(py.exe,
+          ["-c", "import importlib.metadata as m;print(m.version('mitmproxy'))"], { timeout: 15000 });
+        if (version) {
+          const scripts = await execP(py.exe, ["-c", "import sysconfig;print(sysconfig.get_path('scripts'))"]);
+          const exe = path.join(scripts, process.platform === "win32" ? "mitmdump.exe" : "mitmdump");
+          if (fs.existsSync(exe)) found = exe;
+        }
+      } catch { /* 未安装 */ }
+    }
+  }
+  capture.version = version;
+  mitmCache = { at: Date.now(), path: found };
+  if (found) capture.mitmdump = found;
+  return found;
+}
+
+async function installMitmproxy() {
+  if (capture.install.running) return { ok: false, error: "已经在安装中" };
+  const py = await resolvePython();
+  if (!py.exe) {
+    capture.install = { running: false, done: false, error: "未找到 Python，请先安装 Python 3.10+", log: "" };
+    return { ok: false, error: capture.install.error };
+  }
+  capture.install = { running: true, done: false, error: "", log: "准备独立环境 capture/venv…\n" };
+  fs.mkdirSync(CAPTURE_DIR, { recursive: true });
+
+  const runStep = (cmd, args) => new Promise((resolve, reject) => {
+    const child = spawn(cmd, args, { windowsHide: true });
+    child.stdout.on("data", (d) => { capture.install.log = (capture.install.log + d.toString()).slice(-8000); });
+    child.stderr.on("data", (d) => { capture.install.log = (capture.install.log + d.toString()).slice(-8000); });
+    child.on("exit", (code) => (code === 0 ? resolve() : reject(new Error(`退出码 ${code}`))));
+  });
+
+  (async () => {
+    try {
+      if (!fs.existsSync(CAPTURE_VENV_PY)) {
+        capture.install.log += "创建 venv…\n";
+        await runStep(py.exe, ["-m", "venv", CAPTURE_VENV]);
+      }
+      capture.install.log += "安装 mitmproxy（首次约需几分钟）…\n";
+      await runStep(CAPTURE_VENV_PY, ["-m", "pip", "install", "--disable-pip-version-check",
+        "-i", "https://pypi.tuna.tsinghua.edu.cn/simple", "mitmproxy"]);
+      const bin = await resolveMitmdump(true);
+      capture.install.done = Boolean(bin);
+      if (!bin) capture.install.error = "安装完成但未找到 mitmdump";
+      capture.install.log += `\n安装结束：${capture.install.error || "成功"}`;
+    } catch (e) {
+      capture.install.error = e.message;
+      capture.install.log += `\n安装失败：${e.message}`;
+    } finally {
+      capture.install.running = false;
+    }
+  })();
+  return { ok: true };
+}
+
+/* ── Windows 系统代理开关（保存并恢复原值） ── */
+
+async function regQuery(name) {
+  try {
+    const out = await execP("reg", ["query", PROXY_REG, "/v", name]);
+    const m = out.match(/REG_\w+\s+(.+?)\s*$/m);
+    return m ? m[1] : "";
+  } catch {
+    return "";
+  }
+}
+
+async function regSet(name, type, value) {
+  await execP("reg", ["add", PROXY_REG, "/v", name, "/t", type, "/d", String(value), "/f"]);
+}
+
+async function regDel(name) {
+  try {
+    await execP("reg", ["delete", PROXY_REG, "/v", name, "/f"]);
+  } catch { /* 值本来就不存在 */ }
+}
+
+async function notifyProxyChanged() {
+  const script = [
+    "Add-Type -Namespace Wi -Name N -MemberDefinition '[DllImport(\"wininet.dll\", SetLastError=true)] public static extern bool InternetSetOption(IntPtr h, int o, IntPtr b, int l);';",
+    "[Wi.N]::InternetSetOption([IntPtr]::Zero,39,[IntPtr]::Zero,0) | Out-Null;",
+    "[Wi.N]::InternetSetOption([IntPtr]::Zero,37,[IntPtr]::Zero,0) | Out-Null;",
+  ].join(" ");
+  try {
+    await execP("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], { timeout: 10000 });
+  } catch { /* 通知失败不影响代理设置本身 */ }
+}
+
+async function enableSystemProxy() {
+  if (capture.proxy.enabled) return;
+  fs.mkdirSync(CAPTURE_DIR, { recursive: true });
+  const prev = {
+    ProxyEnable: await regQuery("ProxyEnable"),
+    ProxyServer: await regQuery("ProxyServer"),
+    ProxyOverride: await regQuery("ProxyOverride"),
+  };
+  capture.proxy.prev = prev;
+  try { fs.writeFileSync(PROXY_BACKUP_FILE, JSON.stringify(prev)); } catch { /* ignore */ }
+  await regSet("ProxyEnable", "REG_DWORD", 1);
+  await regSet("ProxyServer", "REG_SZ", `127.0.0.1:${CAPTURE_PORT}`);
+  await regSet("ProxyOverride", "REG_SZ", "<local>");
+  await notifyProxyChanged();
+  capture.proxy.enabled = true;
+}
+
+async function disableSystemProxy() {
+  let prev = capture.proxy.prev;
+  if (!prev) {
+    try { prev = JSON.parse(fs.readFileSync(PROXY_BACKUP_FILE, "utf8")); } catch { prev = null; }
+  }
+  if (!prev) {
+    capture.proxy = { enabled: false, prev: null };
+    return;
+  }
+  if (prev.ProxyEnable !== "") await regSet("ProxyEnable", "REG_DWORD", prev.ProxyEnable);
+  else await regDel("ProxyEnable");
+  if (prev.ProxyServer !== "") await regSet("ProxyServer", "REG_SZ", prev.ProxyServer);
+  else await regDel("ProxyServer");
+  if (prev.ProxyOverride !== "") await regSet("ProxyOverride", "REG_SZ", prev.ProxyOverride);
+  else await regDel("ProxyOverride");
+  await notifyProxyChanged();
+  capture.proxy = { enabled: false, prev: null };
+  try { fs.unlinkSync(PROXY_BACKUP_FILE); } catch { /* ignore */ }
+}
+
+/** 从运行配置里挑一个会走代理的 select 组，优先「选择节点」 */
+function pickProxiedGroup(yaml) {
+  const m = yaml.match(/proxy-groups:\s*([\s\S]*?)\nrules:/);
+  if (!m) return "";
+  const names = [...m[1].matchAll(/- name:\s*([^\n]+)\n\s+type:\s*select/gi)]
+    .map((x) => x[1].trim().replace(/^['"]|['"]$/g, ""));
+  return names.find((n) => n.includes("选择节点")) || names.find((n) => n !== "DIRECT") || "";
+}
+
+/**
+ * 确保 mitmproxy 有分流规则。
+ * 该用户的规则以 PROCESS-NAME 为主、末尾 MATCH,DIRECT；mitmproxy 默认由
+ * mitmdump.exe 拉起 python.exe 子进程做网络 IO，进程名不唯一也不好匹配。
+ * 这里用改名后的 tl_capture.exe 启动，并按进程名精确分流。
+ */
+async function ensureCaptureProxyRule() {
+  try {
+    const old = fs.readFileSync(RUNTIME_CFG, "utf8");
+    const desired = `PROCESS-NAME,tl_capture.exe,`;
+    const group = pickProxiedGroup(old);
+    if (!group) {
+      captureLog("未找到可用的代理组，抓包出站可能被直连");
+      return false;
+    }
+    let next = old;
+    // 清理早期无效规则（mitmdump.exe / venv python 路径）
+    const legacyName = `PROCESS-NAME,mitmdump.exe,${group}`;
+    const legacyPath = `PROCESS-PATH,${CAPTURE_VENV_PY},${group}`;
+    if (next.includes(legacyName)) next = modifyRulesYaml(next, "delete", legacyName);
+    if (next.includes(legacyPath)) next = modifyRulesYaml(next, "delete", legacyPath);
+    if (!next.includes(`${desired}${group}`)) {
+      next = modifyRulesYaml(next, "add", `${desired}${group}`);
+    }
+    if (next === old) return false;
+    try { fs.writeFileSync(RUNTIME_CFG + ".bak-traffic", old, "utf8"); } catch { /* ignore */ }
+    fs.writeFileSync(RUNTIME_CFG + ".tmp", next, "utf8");
+    fs.renameSync(RUNTIME_CFG + ".tmp", RUNTIME_CFG);
+    try {
+      await apiWrite("PUT", "/configs?force=true", { payload: next });
+      logEvent("system", `抓包自动添加出口规则：${desired}${group}`);
+      captureLog(`已添加抓包出口规则：${desired}${group}`);
+      return true;
+    } catch (e) {
+      fs.writeFileSync(RUNTIME_CFG, old, "utf8");
+      captureLog(`添加抓包出口规则失败，已还原：${e.message}`);
+      return false;
+    }
+  } catch (e) {
+    captureLog(`检查抓包出口规则失败：${e.message}`);
+    return false;
+  }
+}
+
+/**
+ * 生成 mitmproxy 的启动器：复制基础解释器为 tl_capture.exe。
+ * venv 里的 python.exe 是重定向器，会拉起另一个 python.exe 子进程做网络 IO，
+ * 导致 Clash 的 PROCESS-NAME 分流无法命中；直接改名的解释器进程内运行，进程名稳定。
+ */
+async function resolveCaptureLauncher() {
+  const basePrefix = await execP(CAPTURE_VENV_PY, ["-c", "import sys;print(sys.base_prefix)"]);
+  const src = path.join(basePrefix, "python.exe");
+  const dst = path.join(basePrefix, "tl_capture.exe");
+  if (!fs.existsSync(dst)) {
+    if (!fs.existsSync(src)) throw new Error("未找到基础 Python 解释器：" + src);
+    try { fs.copyFileSync(src, dst); }
+    catch (e) { throw new Error("无法创建抓包启动器：" + e.message); }
+  }
+  return dst;
+}
+
+/** 找 Clash 的本地混合端口，作为 mitmproxy 的上游代理 */
+async function detectClashProxy() {
+  try {
+    const ps = await regQuery("ProxyServer");
+    const m = ps.match(/^(?:https?:\/\/)?(127\.0\.0\.1|localhost):(\d+)/i);
+    if (m && Number(m[2]) !== CAPTURE_PORT) return `http://${m[1]}:${m[2]}`;
+  } catch { /* ignore */ }
+  try {
+    const yml = fs.readFileSync(RUNTIME_CFG, "utf8");
+    const m = yml.match(/^mixed-port:\s*(\d+)/m);
+    if (m) return `http://127.0.0.1:${m[1]}`;
+  } catch { /* ignore */ }
+  return "";
+}
+
+async function startCapture({ withProxy = true } = {}) {
+  if (capture.running) return { ok: true };
+  const bin = await resolveMitmdump(true);
+  if (!bin) throw new Error("mitmdump 未安装，请先点「安装 mitmproxy」");
+  if (!fs.existsSync(CAPTURE_ADDON)) throw new Error("缺少抓包脚本 capture/mitm_addon.py");
+  fs.mkdirSync(CAPTURE_CONF, { recursive: true });
+  const launcher = await resolveCaptureLauncher();
+
+  // mitmproxy 的出站流量如果不走代理，遇到被墙站点会全部失败（表现为整网 502）。
+  await ensureCaptureProxyRule();
+
+  const upstream = await detectClashProxy();
+  const bootstrap = "import sys;from mitmproxy.tools.main import mitmdump;sys.argv[0]='mitmdump';mitmdump()";
+  const args = [
+    "-c", bootstrap,
+    "-q", "-s", CAPTURE_ADDON,
+    "--listen-host", "127.0.0.1",
+    "--listen-port", String(CAPTURE_PORT),
+    "--mode", upstream ? `upstream:${upstream}/` : "regular",
+    "--set", `confdir=${CAPTURE_CONF}`,
+    "--set", "block_global=false",
+    "--set", "stream_large_bodies=2m",
+  ];
+  const child = spawn(launcher, args, {
+    cwd: CAPTURE_DIR,
+    windowsHide: true,
+    env: {
+      ...process.env,
+      PYTHONPATH: [CAPTURE_SITE_PACKAGES, process.env.PYTHONPATH].filter(Boolean).join(path.delimiter),
+      TL_FLOW_ENDPOINT: `http://127.0.0.1:${PORT}/api/capture/flow`,
+      TL_BODY_ENDPOINT: `http://127.0.0.1:${PORT}/api/capture/body`,
+      TL_CAPTURE_TOKEN: CAPTURE_TOKEN,
+    },
+  });
+  capture.child = child;
+  capture.running = true;
+  capture.startedAt = Date.now();
+  captureLog(`mitmdump 已启动，监听 127.0.0.1:${CAPTURE_PORT}${upstream ? "，上游代理 " + upstream : ""}`);
+  child.stdout.on("data", (d) => captureLog(d.toString()));
+  child.stderr.on("data", (d) => captureLog(d.toString()));
+  child.on("exit", (code) => {
+    capture.running = false;
+    capture.child = null;
+    captureLog(`mitmdump 退出（code=${code}）`);
+  });
+
+  await new Promise((r) => setTimeout(r, 1500));
+  if (!capture.running) {
+    if (withProxy) { /* 启动失败不碰代理 */ }
+    throw new Error("mitmdump 启动失败，请查看抓包日志");
+  }
+  if (withProxy) await enableSystemProxy();
+  return { ok: true };
+}
+
+async function stopCapture() {
+  if (capture.child && capture.child.pid) {
+    try {
+      await execP("taskkill", ["/PID", String(capture.child.pid), "/T", "/F"], { timeout: 8000 });
+    } catch { /* 进程可能已退出 */ }
+  }
+  capture.child = null;
+  capture.running = false;
+  await disableSystemProxy();
+  return { ok: true };
+}
+
+/* ── 抓包数据落库 ── */
+
+const stInsertFlow = db.prepare(`
+  INSERT OR REPLACE INTO capture_flow
+    (id, ts, method, scheme, host, port, path, url, status, content_type,
+     req_size, resp_size, duration, client, req_headers, resp_headers,
+     req_body, resp_body, body_encoding, body_truncated,
+     proc, proc_path, req_body_full, resp_body_full)
+  VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+`);
+
+function ingestFlow(f) {
+  if (!f || !f.id) return false;
+  const body = typeof f.respBody === "object" && f.respBody ? f.respBody : {};
+  const reqBody = typeof f.reqBody === "object" && f.reqBody ? f.reqBody : {};
+  stInsertFlow.run(
+    String(f.id).slice(0, 80),
+    Number(f.ts) || Date.now(),
+    String(f.method || "").slice(0, 16),
+    String(f.scheme || "").slice(0, 12),
+    String(f.host || "").slice(0, 300),
+    String(f.port || "").slice(0, 8),
+    String(f.path || "").slice(0, 4000),
+    String(f.url || "").slice(0, 4000),
+    Number(f.status) || 0,
+    String(f.contentType || "").slice(0, 200),
+    Number(f.reqSize) || 0,
+    Number(f.respSize) || 0,
+    Number(f.duration) || 0,
+    String(f.client || "").slice(0, 64),
+    JSON.stringify(f.reqHeaders || {}).slice(0, 20000),
+    JSON.stringify(f.respHeaders || {}).slice(0, 20000),
+    String(reqBody.text || "").slice(0, 8192),
+    String(body.text || "").slice(0, 8192),
+    String(body.encoding || "text"),
+    body.truncated ? 1 : 0,
+    String(f.proc || "").slice(0, 200),
+    String(f.procPath || "").slice(0, 500),
+    f.reqBodyFull ? 1 : 0,
+    f.respBodyFull ? 1 : 0
+  );
+  return true;
+}
+
+function captureBodyFile(id, kind) {
+  const safe = String(id).replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 64) || "unknown";
+  return path.join(CAPTURE_BODIES, `${safe}-${kind === "req" ? "req" : "resp"}.bin`);
+}
+
+function readRawBody(req, maxBytes) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on("data", (chunk) => {
+      size += chunk.length;
+      if (size > maxBytes) {
+        reject(Object.assign(new Error("正文过大"), { statusCode: 413 }));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => resolve(Buffer.concat(chunks)));
+    req.on("error", reject);
+  });
+}
+
+function listCaptureFlows({ q = "", method = "", status = "", limit = "", offset = "" }) {
+  const where = [];
+  const args = [];
+  if (q) {
+    where.push("(host LIKE ? OR path LIKE ? OR url LIKE ? OR proc LIKE ?)");
+    const like = `%${q}%`;
+    args.push(like, like, like, like);
+  }
+  if (method) {
+    where.push("method = ?");
+    args.push(String(method).toUpperCase());
+  }
+  const s = String(status || "");
+  if (/^[1-5]xx$/i.test(s)) {
+    const base = Number(s[0]) * 100;
+    where.push("status BETWEEN ? AND ?");
+    args.push(base, base + 99);
+  } else if (Number(s)) {
+    where.push("status = ?");
+    args.push(Number(s));
+  }
+  const sqlWhere = where.length ? `WHERE ${where.join(" AND ")}` : "";
+  const total = db.prepare(`SELECT COUNT(*) AS n FROM capture_flow ${sqlWhere}`).get(...args).n;
+  const lim = Math.min(Math.max(Number(limit) || 100, 1), 500);
+  const off = Math.max(Number(offset) || 0, 0);
+  const rows = db.prepare(
+    `SELECT id, ts, method, scheme, host, port, path, url, status,
+            content_type AS contentType, req_size AS reqSize, resp_size AS respSize,
+            duration, client, proc, proc_path AS procPath,
+            req_body_full AS reqBodyFull, resp_body_full AS respBodyFull
+     FROM capture_flow ${sqlWhere} ORDER BY ts DESC LIMIT ? OFFSET ?`
+  ).all(...args, lim, off);
+  return { total, rows, limit: lim, offset: off };
+}
+
+function parseHeaderPairs(raw) {
+  try {
+    const obj = JSON.parse(raw || "{}");
+    return Object.entries(obj).map(([name, value]) => ({ name, value: String(value) }));
+  } catch {
+    return [];
+  }
+}
+
+function headersMime(raw) {
+  const hit = parseHeaderPairs(raw).find((h) => h.name.toLowerCase() === "content-type");
+  return hit ? hit.value : "application/octet-stream";
+}
+
+async function captureStatus() {
+  const bin = capture.running ? capture.mitmdump : await resolveMitmdump();
+  const count = db.prepare("SELECT COUNT(*) AS n FROM capture_flow").get().n;
+  return {
+    installed: Boolean(bin),
+    version: capture.version || "",
+    python: (await resolvePython()).exe,
+    running: capture.running,
+    startedAt: capture.startedAt,
+    port: CAPTURE_PORT,
+    proxy: { enabled: capture.proxy.enabled, server: capture.proxy.enabled ? `127.0.0.1:${CAPTURE_PORT}` : "" },
+    cert: { exists: fs.existsSync(CAPTURE_CERT), installed: fs.existsSync(CERT_MARK_FILE), path: CAPTURE_CERT },
+    install: capture.install,
+    log: capture.log.slice(-40),
+    count,
+  };
+}
+
 function buildStats({ range, day, q, exit, ruleType }) {
   const today = dayStr(Date.now());
   const rangeMode = range === "all" ? "all" : (Number(range) === 30 ? 30 : 7);
   const w = [];
   const a = [];
+  // 顶部日期：空 = 今天（与其它页面一致），"all" = 跨天，其余为具体日期
+  const singleDay = day === "all" ? "" : (day || today);
   let effectiveScope = "";
 
-  if (day && day !== "all") {
+  if (singleDay) {
     w.push("day = ?");
-    a.push(day);
-    effectiveScope = day;
+    a.push(singleDay);
+    effectiveScope = singleDay;
   } else if (rangeMode !== "all") {
     w.push("day >= date(?, ?)");
     a.push(today, `-${rangeMode - 1} day`);
@@ -977,12 +1643,12 @@ function buildStats({ range, day, q, exit, ruleType }) {
   let hourLabel = today;
   let minStart = 0;
   let minEnd = Number.MAX_SAFE_INTEGER;
-  if (day && day !== "all") {
-    const startMs = new Date(day + "T00:00:00").getTime();
+  if (singleDay) {
+    const startMs = new Date(singleDay + "T00:00:00").getTime();
     if (!Number.isNaN(startMs)) {
       minStart = Math.floor(startMs / 60000);
       minEnd = minStart + 1440;
-      hourLabel = day;
+      hourLabel = singleDay;
     }
   } else {
     const todayStartMs = new Date(today + "T00:00:00").getTime();
@@ -1026,7 +1692,7 @@ function buildStats({ range, day, q, exit, ruleType }) {
   return {
     scope: effectiveScope,
     range: rangeMode,
-    day: day || "",
+    day: singleDay || "all",
     today,
     hourLabel,
     totals: { up, down, total: up + down, days: days.length },
@@ -1255,7 +1921,10 @@ function writeBudget(obj) {
   return saved;
 }
 
-/** 当日 / 当月已用（取台账口径，与页面「今日流量」一致） */
+/** 代理口径：排除直连与拦截（机场配额只消耗代理流量） */
+const PROXIED_SQL = "proxy IS NOT NULL AND proxy <> '' AND proxy NOT IN ('DIRECT','REJECT')";
+
+/** 当日 / 当月已用（代理流量口径） */
 function budgetUsage(today) {
   const month = today.slice(0, 7);
   const q = (where, args) => {
@@ -1269,8 +1938,8 @@ function budgetUsage(today) {
     }
   };
   return {
-    dayUsed: q("day = ?", [today]),
-    monthUsed: q("day LIKE ?", [month + "%"]),
+    dayUsed: q(`day = ? AND ${PROXIED_SQL}`, [today]),
+    monthUsed: q(`substr(day,1,7) = ? AND ${PROXIED_SQL}`, [month]),
     month,
   };
 }
@@ -1386,7 +2055,7 @@ async function fetchSubscriptionInfo(url) {
   }
 }
 
-/* 本机流量消耗：今天 / 本月 / 近 30 天，直接来自台账数据库 */
+/* 本机代理流量消耗：今天 / 本月 / 近 30 天，仅统计代理出口（不含直连/拦截） */
 function localUsage() {
   const today = dayStr(Date.now());
   const month = today.slice(0, 7);
@@ -1401,9 +2070,9 @@ function localUsage() {
       return { up: 0, down: 0, hits: 0, days: 0 };
     }
   };
-  const todayRow = row("day = ?", [today]);
-  const monthRow = row("substr(day,1,7) = ?", [month]);
-  const thirty = row("day >= date(?, '-30 day')", [today]);
+  const todayRow = row(`day = ? AND ${PROXIED_SQL}`, [today]);
+  const monthRow = row(`substr(day,1,7) = ? AND ${PROXIED_SQL}`, [month]);
+  const thirty = row(`day >= date(?, '-30 day') AND ${PROXIED_SQL}`, [today]);
   const sum = (r) => (Number(r.up) || 0) + (Number(r.down) || 0);
   return {
     today: { up: todayRow.up, down: todayRow.down, total: sum(todayRow), hits: todayRow.hits, label: today },
@@ -1657,6 +2326,222 @@ const server = http.createServer(async (req, res) => {
       }
     }
 
+    if (url.pathname === "/api/conns") {
+      try {
+        return json(res, 200, buildConns({
+          proc: url.searchParams.get("proc") || "",
+          host: url.searchParams.get("host") || "",
+          day: url.searchParams.get("day") || "",
+          limit: url.searchParams.get("limit") || "",
+        }));
+      } catch (e) {
+        return json(res, 500, { error: e.message });
+      }
+    }
+
+    /* ── 内容抓包（mitmproxy） ── */
+    if (url.pathname === "/api/capture/status") {
+      try {
+        return json(res, 200, await captureStatus());
+      } catch (e) {
+        return json(res, 500, { error: e.message });
+      }
+    }
+
+    if (url.pathname === "/api/capture/install" && req.method === "POST") {
+      try {
+        return json(res, 200, await installMitmproxy());
+      } catch (e) {
+        return json(res, 500, { error: e.message });
+      }
+    }
+
+    if (url.pathname === "/api/capture/start" && req.method === "POST") {
+      try {
+        const body = await readJsonBody(req);
+        await startCapture({ withProxy: body.proxy !== false });
+        return json(res, 200, await captureStatus());
+      } catch (e) {
+        return json(res, 500, { error: e.message });
+      }
+    }
+
+    if (url.pathname === "/api/capture/stop" && req.method === "POST") {
+      try {
+        await stopCapture();
+        return json(res, 200, await captureStatus());
+      } catch (e) {
+        return json(res, 500, { error: e.message });
+      }
+    }
+
+    if (url.pathname === "/api/capture/proxy" && req.method === "POST") {
+      try {
+        const body = await readJsonBody(req);
+        if (body.enable) await enableSystemProxy();
+        else await disableSystemProxy();
+        return json(res, 200, await captureStatus());
+      } catch (e) {
+        return json(res, 500, { error: e.message });
+      }
+    }
+
+    if (url.pathname === "/api/capture/cert/install" && req.method === "POST") {
+      if (!fs.existsSync(CAPTURE_CERT)) {
+        return json(res, 400, { error: "证书尚未生成，请先启动一次抓包" });
+      }
+      try {
+        const out = await execP("certutil", ["-user", "-addstore", "-f", "Root", CAPTURE_CERT], { timeout: 30000 });
+        try { fs.writeFileSync(CERT_MARK_FILE, JSON.stringify({ installedAt: Date.now() })); } catch { /* ignore */ }
+        return json(res, 200, { ok: true, output: out });
+      } catch (e) {
+        return json(res, 500, { error: String(e.stderr || e.message || "").trim() });
+      }
+    }
+
+    if (url.pathname === "/api/capture/cert") {
+      if (!fs.existsSync(CAPTURE_CERT)) return json(res, 404, { error: "证书尚未生成，请先启动一次抓包" });
+      const buf = fs.readFileSync(CAPTURE_CERT);
+      res.writeHead(200, {
+        "Content-Type": "application/x-x509-ca-cert",
+        "Content-Disposition": "attachment; filename=mitmproxy-ca-cert.cer",
+        "Content-Length": buf.length,
+      });
+      return res.end(buf);
+    }
+
+    if (url.pathname === "/api/capture/flow" && req.method === "POST") {
+      try {
+        if (req.headers["x-capture-token"] !== CAPTURE_TOKEN) {
+          return json(res, 403, { error: "抓包令牌无效" });
+        }
+        const body = await readJsonBody(req, 512 * 1024);
+        ingestFlow(body);
+        return json(res, 200, { ok: true });
+      } catch (e) {
+        return json(res, e.statusCode || 500, { error: e.message });
+      }
+    }
+
+    if (url.pathname === "/api/capture/flow" && req.method === "GET") {
+      const id = url.searchParams.get("id") || "";
+      const row = db.prepare("SELECT * FROM capture_flow WHERE id = ?").get(id);
+      if (!row) return json(res, 404, { error: "未找到该请求" });
+      row.hasReqBody = fs.existsSync(captureBodyFile(id, "req"));
+      row.hasRespBody = fs.existsSync(captureBodyFile(id, "resp"));
+      return json(res, 200, row);
+    }
+
+    if (url.pathname === "/api/capture/flows" && req.method === "GET") {
+      try {
+        return json(res, 200, listCaptureFlows({
+          q: url.searchParams.get("q") || "",
+          method: url.searchParams.get("method") || "",
+          status: url.searchParams.get("status") || "",
+          limit: url.searchParams.get("limit") || "",
+          offset: url.searchParams.get("offset") || "",
+        }));
+      } catch (e) {
+        return json(res, 500, { error: e.message });
+      }
+    }
+
+    if (url.pathname === "/api/capture/body" && req.method === "POST") {
+      try {
+        if (req.headers["x-capture-token"] !== CAPTURE_TOKEN) {
+          return json(res, 403, { error: "抓包令牌无效" });
+        }
+        const id = url.searchParams.get("id") || "";
+        const kind = url.searchParams.get("kind") === "req" ? "req" : "resp";
+        if (!id) return json(res, 400, { error: "缺少 id" });
+        const buf = await readRawBody(req, 4 * 1024 * 1024);
+        fs.mkdirSync(CAPTURE_BODIES, { recursive: true });
+        fs.writeFileSync(captureBodyFile(id, kind), buf);
+        return json(res, 200, { ok: true, size: buf.length });
+      } catch (e) {
+        return json(res, e.statusCode || 500, { error: e.message });
+      }
+    }
+
+    if (url.pathname === "/api/capture/body" && req.method === "GET") {
+      const id = url.searchParams.get("id") || "";
+      const kind = url.searchParams.get("kind") === "req" ? "req" : "resp";
+      const row = db.prepare("SELECT * FROM capture_flow WHERE id = ?").get(id);
+      if (!row) return json(res, 404, { error: "未找到该请求" });
+      const file = captureBodyFile(id, kind);
+      if (!fs.existsSync(file)) return json(res, 404, { error: "该请求正文未保存完整内容（仅预览）" });
+      const buf = fs.readFileSync(file);
+      const type = kind === "req"
+        ? (String(row.req_headers || "").match(/"content-type":"([^"]+)"/i) || [])[1]
+        : row.content_type;
+      res.writeHead(200, {
+        "Content-Type": type || "application/octet-stream",
+        "Content-Length": buf.length,
+        "Content-Disposition": `attachment; filename="${kind}-${row.host.replace(/[^\w.-]/g, "_")}-${row.id.slice(0, 8)}.txt"`,
+      });
+      return res.end(buf);
+    }
+
+    if (url.pathname === "/api/capture/delete" && req.method === "POST") {
+      try {
+        const body = await readJsonBody(req);
+        const id = String(body.id || "");
+        if (!id) return json(res, 400, { error: "缺少 id" });
+        db.prepare("DELETE FROM capture_flow WHERE id = ?").run(id);
+        for (const kind of ["req", "resp"]) {
+          try { fs.unlinkSync(captureBodyFile(id, kind)); } catch { /* ignore */ }
+        }
+        return json(res, 200, { ok: true });
+      } catch (e) {
+        return json(res, 500, { error: e.message });
+      }
+    }
+
+    if (url.pathname === "/api/capture/har" && req.method === "GET") {
+      const limit = Math.min(Math.max(Number(url.searchParams.get("limit")) || 500, 1), 2000);
+      const rows = db.prepare("SELECT * FROM capture_flow ORDER BY ts DESC LIMIT ?").all(limit);
+      const entries = rows.reverse().map((r) => ({
+        startedDateTime: new Date(r.ts || Date.now()).toISOString(),
+        time: Math.round((r.duration || 0) * 1000),
+        request: {
+          method: r.method, url: r.url,
+          httpVersion: "HTTP/1.1",
+          headers: parseHeaderPairs(r.req_headers),
+          queryString: [],
+          cookies: [],
+          headersSize: -1, bodySize: r.req_size || 0,
+          postData: r.req_body ? { mimeType: headersMime(r.req_headers), text: r.req_body } : undefined,
+        },
+        response: {
+          status: r.status,
+          statusText: "", httpVersion: "HTTP/1.1",
+          headers: parseHeaderPairs(r.resp_headers),
+          cookies: [], content: {
+            size: r.resp_size || 0,
+            mimeType: r.content_type || "application/octet-stream",
+            text: r.resp_body || "",
+          },
+          redirectURL: "", headersSize: -1, bodySize: r.resp_size || 0,
+        },
+        cache: {}, timings: { send: 0, wait: Math.round((r.duration || 0) * 1000), receive: 0 },
+        _proc: r.proc || "",
+      }));
+      const har = {
+        log: { version: "1.2", creator: { name: "traffic-dashboard", version: "1.0" }, entries },
+      };
+      res.writeHead(200, {
+        "Content-Type": "application/json; charset=utf-8",
+        "Content-Disposition": `attachment; filename="capture-${new Date().toISOString().slice(0, 10)}.har"`,
+      });
+      return res.end(JSON.stringify(har));
+    }
+
+    if (url.pathname === "/api/capture/clear" && req.method === "POST") {
+      db.exec("DELETE FROM capture_flow");
+      try { fs.rmSync(CAPTURE_BODIES, { recursive: true, force: true }); } catch { /* ignore */ }
+      return json(res, 200, { ok: true });
+    }
+
     if (url.pathname === "/api/stats") {
       try {
         return json(res, 200, buildStats({
@@ -1865,8 +2750,9 @@ const server = http.createServer(async (req, res) => {
         if (day) {
           db.prepare("DELETE FROM traffic_daily WHERE day = ?").run(day);
           db.prepare("DELETE FROM kernel_day WHERE day = ?").run(day);
+          db.prepare("DELETE FROM conn_log WHERE day = ?").run(day);
         } else {
-          db.exec("DELETE FROM traffic_daily; DELETE FROM timeline; DELETE FROM events; DELETE FROM conn_seen; DELETE FROM minute_agg; DELETE FROM kernel_day;");
+          db.exec("DELETE FROM traffic_daily; DELETE FROM timeline; DELETE FROM events; DELETE FROM conn_seen; DELETE FROM minute_agg; DELETE FROM kernel_day; DELETE FROM conn_log;");
           seen.clear();
           minuteAgg.clear();
           alertCooldown.clear();
@@ -1926,6 +2812,13 @@ const server = http.createServer(async (req, res) => {
 
 (async function main() {
   pipeName = discoverPipe();
+  // 上次抓包异常退出可能把系统代理留在 mitmproxy 上，启动时先恢复
+  try {
+    if (fs.existsSync(PROXY_BACKUP_FILE)) {
+      await disableSystemProxy();
+      console.log("已恢复抓包前的系统代理设置");
+    }
+  } catch { /* ignore */ }
   if (pipeName) {
     try {
       const v = await apiGet("/version");

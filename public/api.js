@@ -62,6 +62,13 @@ export function fetchInspectApi({ proc, host, day }, opts) {
   return requestJson("inspect", "/api/inspect?" + p.toString(), { priority: true, ...opts });
 }
 
+/** 某条 (进程, 域名) 组合的连接明细：live 实时 + history 最近 7 天 */
+export function fetchConnsApi({ proc, host, day }, opts) {
+  const p = new URLSearchParams({ proc, host });
+  if (day && day !== "all") p.set("day", day);
+  return requestJson("conns", "/api/conns?" + p.toString(), opts);
+}
+
 export function fetchStatsApi(query, range, opts) {
   const p = new URLSearchParams(query);
   p.set("range", String(range));
@@ -74,7 +81,39 @@ const CLASH_ENDPOINTS = {
   rules: "/api/clash/rules",
   files: "/api/clash/files",
   quota: "/api/clash/quota",
+  capture: "/api/capture/status",
 };
+
+export function fetchCaptureFlowApi(id) {
+  return requestJson("capture-flow", "/api/capture/flow?id=" + encodeURIComponent(id), { priority: true });
+}
+
+export function fetchCaptureFlowsApi(params = {}, opts = {}) {
+  const qs = new URLSearchParams();
+  for (const [k, v] of Object.entries(params)) {
+    if (v !== "" && v != null) qs.set(k, v);
+  }
+  return requestJson("capture-flows", "/api/capture/flows?" + qs.toString(), {
+    priority: opts.priority !== false,
+  });
+}
+
+export function deleteCaptureFlowApi(id) {
+  return requestJson("capture-delete", "/api/capture/delete", {
+    priority: true,
+    method: "POST",
+    body: { id },
+  });
+}
+
+/** 抓包控制：install / start / stop / cert/install / clear */
+export function captureActionApi(action, body) {
+  return requestJson("capture-action", "/api/capture/" + action, {
+    priority: true,
+    method: "POST",
+    body: body || {},
+  });
+}
 
 export function fetchClashApi(view, opts) {
   const ep = CLASH_ENDPOINTS[view];

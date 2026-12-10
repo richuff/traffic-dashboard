@@ -13,6 +13,8 @@ import { bus, setState, state } from "../state.js";
 const FILE_LINE_H = 20;
 const FILE_OVERSCAN = 15;
 let fileScrollRaf = 0;
+let fileLayout = null;
+let fileMeasureCtx = null;
 let activeDrawer = null;
 
 /* ── 节点测速 / 切换 ───────────────────────────────────────── */
@@ -125,7 +127,7 @@ function budgetBarHtml(title, s) {
   if (!s || !s.limit) {
     return `<div class="budget-item is-none">
       <div class="budget-item__head"><span>${esc(title)}</span><b class="dim">未设置配额</b></div>
-      <p class="cover-note">已用 ${fmtBytes(s ? s.used : 0)}。在下方填写配额后显示进度。</p>
+      <p class="cover-note">已用 ${fmtBytes(s ? s.used : 0)}。点击右上角「设置预算」填写配额。</p>
     </div>`;
   }
   const pct = Math.min(100, Math.max(0, (s.pct || 0) * 100));
@@ -154,16 +156,60 @@ export function renderBudget(status, budget) {
   host.innerHTML =
     budgetBarHtml("今日流量", st.day) +
     budgetBarHtml(`本月流量${st.monthLabel ? " (" + st.monthLabel + ")" : ""}`, st.month);
+}
 
-  // 表单回填优先用服务端刚返回的 budget，避免被上一轮 /api/data 快照覆盖
-  const b = budget || (state.data && state.data.kpi && state.data.kpi.budget) || {};
-  const setIfIdle = (id, v) => {
-    const el = $(id);
-    if (el && document.activeElement !== el) el.value = v;
-  };
-  setIfIdle("budget-day", b.day ? String(Math.round(b.day / GB * 100) / 100) : "");
-  setIfIdle("budget-month", b.month ? String(Math.round(b.month / GB * 100) / 100) : "");
-  setIfIdle("budget-warn", String(b.warn || 80));
+/* 预算配置收进抽屉：卡片上只保留进度，避免把表单全堆在下面 */
+function openBudgetDrawer() {
+  const b = (state.data && state.data.kpi && state.data.kpi.budget) || {};
+
+  const wrap = document.createElement("div");
+  wrap.className = "rule-form";
+  const field = (labelText, inputId, value, unit, attrs = "") => `
+    <label class="rule-field"><span>${esc(labelText)}</span>
+      <div class="budget-input">
+        <input type="number" class="clash-search" id="${inputId}" value="${esc(value)}" placeholder="0 = 不限制" ${attrs} autocomplete="off">
+        <em>${unit}</em>
+      </div>
+    </label>`;
+  wrap.innerHTML =
+    field("日配额", "budget-day", b.day ? String(Math.round((b.day / GB) * 100) / 100) : "", "GB", 'min="0" step="1"') +
+    field("月配额", "budget-month", b.month ? String(Math.round((b.month / GB) * 100) / 100) : "", "GB", 'min="0" step="1"') +
+    field("告警阈值", "budget-warn", String(b.warn || 80), "%", 'min="1" max="100" step="1"') +
+    `<p class="cover-note">填 0 表示不限制；用量达到告警阈值后进度条会变为警示色。</p>`;
+
+  const saveBtn = createButton({ label: "保存预算", variant: "primary" }).el;
+  const actions = document.createElement("div");
+  actions.className = "rule-form__actions";
+  actions.appendChild(saveBtn);
+  wrap.appendChild(actions);
+
+  const drawer = createDrawer({
+    title: "设置流量预算",
+    placement: "right",
+    content: wrap,
+    onClose: () => { activeDrawer = null; },
+  });
+  activeDrawer = drawer;
+  drawer.open();
+
+  saveBtn.addEventListener("click", async () => {
+    const day = Math.max(0, Number($("budget-day").value) || 0);
+    const month = Math.max(0, Number($("budget-month").value) || 0);
+    const warn = Math.min(100, Math.max(1, Number($("budget-warn").value) || 80));
+    saveBtn.disabled = true;
+    saveBtn.textContent = "保存中…";
+    try {
+      const r = (await saveBudgetApi({ day: Math.round(day * GB), month: Math.round(month * GB), warn })).data;
+      if (r && r.status) renderBudget(r.status, r.budget);
+      toast.success("预算已保存");
+      drawer.close();
+      bus.emit("data:refresh");
+    } catch (e) {
+      if (!isAbortError(e)) toast.error("保存预算失败：" + e.message);
+      saveBtn.disabled = false;
+      saveBtn.textContent = "保存预算";
+    }
+  });
 }
 
 async function loadBudget() {
@@ -175,26 +221,6 @@ async function loadBudget() {
       const host = $("budget-box");
       if (host) host.innerHTML = `<p class="cover-note is-err">读取预算失败：${esc(e.message)}</p>`;
     }
-  }
-}
-
-async function saveBudgetFromForm(btn) {
-  const day = Math.max(0, Number($("budget-day").value) || 0);
-  const month = Math.max(0, Number($("budget-month").value) || 0);
-  const warn = Math.min(100, Math.max(1, Number($("budget-warn").value) || 80));
-  btn.disabled = true;
-  const prev = btn.textContent;
-  btn.textContent = "保存中…";
-  try {
-    const r = (await saveBudgetApi({ day: Math.round(day * GB), month: Math.round(month * GB), warn })).data;
-    if (r && r.status) renderBudget(r.status, r.budget);
-    toast.success("预算已保存");
-    bus.emit("data:refresh");
-  } catch (e) {
-    if (!isAbortError(e)) toast.error("保存预算失败：" + e.message);
-  } finally {
-    btn.disabled = false;
-    btn.textContent = prev;
   }
 }
 
@@ -921,14 +947,69 @@ function computeFilteredIndices(lines, filterText) {
   return idx;
 }
 
+/** 在 offsets 中查找第一个 >= value 的下标 */
+function lowerBoundOffset(offsets, value, hi) {
+  let lo = 0;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (offsets[mid] < value) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+/** 按当前换行模式与可视宽度，为每一行计算高度和累计偏移（供虚拟滚动定位） */
+function computeFileLayout(viewport, seq, count) {
+  const lines = state.clashFileLines;
+  const wrap = state.clashFileWrap !== false;
+  const width = viewport.clientWidth || 760;
+  const heights = new Float32Array(count);
+  const offsets = new Float64Array(count + 1);
+  let total = 0;
+
+  if (!wrap) {
+    for (let i = 0; i < count; i++) {
+      heights[i] = FILE_LINE_H;
+      offsets[i] = total;
+      total += FILE_LINE_H;
+    }
+  } else {
+    if (!fileMeasureCtx) fileMeasureCtx = document.createElement("canvas").getContext("2d");
+    const cs = getComputedStyle(viewport);
+    fileMeasureCtx.font = `${cs.fontSize} ${cs.fontFamily}`;
+    // 扣除行号列(54px)与右侧内边距(14px)，再留 1px 余量避免半像素误差
+    const avail = Math.max(120, width - 54 - 14 - 1);
+    for (let i = 0; i < count; i++) {
+      const text = lines[seq ? seq[i] : i] || " ";
+      const rows = Math.max(1, Math.ceil((fileMeasureCtx.measureText(text).width + 1) / avail));
+      heights[i] = rows * FILE_LINE_H;
+      offsets[i] = total;
+      total += heights[i];
+    }
+  }
+  offsets[count] = total;
+  return { lines, seq, count, wrap, width, heights, offsets, total };
+}
+
+function ensureFileLayout(viewport, seq, count) {
+  const width = viewport.clientWidth || 760;
+  const wrap = state.clashFileWrap !== false;
+  if (!fileLayout || fileLayout.lines !== state.clashFileLines || fileLayout.seq !== seq
+      || fileLayout.count !== count || fileLayout.wrap !== wrap || fileLayout.width !== width) {
+    fileLayout = computeFileLayout(viewport, seq, count);
+  }
+  return fileLayout;
+}
+
 function renderVirtualFileWindow() {
   const viewport = $("clash-file-viewport");
   if (!viewport) return;
   const lines = state.clashFileLines;
   if (!lines.length) return;
+  viewport.classList.toggle("is-wrap", state.clashFileWrap !== false);
 
   const filteredIdx = state.clashFileVisibleIdx;
-  const total = filteredIdx ? filteredIdx.length : lines.length;
+  const count = filteredIdx ? filteredIdx.length : lines.length;
 
   let spacer = viewport.querySelector(".clash-file-spacer");
   let layer = viewport.querySelector(".clash-file-lines");
@@ -942,25 +1023,30 @@ function renderVirtualFileWindow() {
     viewport.appendChild(spacer);
   }
 
-  if (total === 0) {
+  if (count === 0) {
     spacer.style.height = "auto";
     layer.style.transform = "translateY(0px)";
     layer.innerHTML = `<div class="clash-file-placeholder">当前文件没有匹配 “${esc(state.clashFileFilter)}” 的行</div>`;
     return;
   }
 
-  spacer.style.height = (total * FILE_LINE_H) + "px";
+  const layout = ensureFileLayout(viewport, filteredIdx, count);
+  const { offsets, heights } = layout;
+  spacer.style.height = layout.total + "px";
+
   const viewH = viewport.clientHeight || 520;
   const scrollTop = viewport.scrollTop || 0;
-  const start = Math.max(0, Math.floor(scrollTop / FILE_LINE_H) - FILE_OVERSCAN);
-  const end = Math.min(total, Math.ceil((scrollTop + viewH) / FILE_LINE_H) + FILE_OVERSCAN);
+  const start = Math.max(0, lowerBoundOffset(offsets, scrollTop, count + 1) - 1 - FILE_OVERSCAN);
+  const firstPastEnd = lowerBoundOffset(offsets, scrollTop + viewH, count + 1);
+  const end = Math.min(count, firstPastEnd + FILE_OVERSCAN);
 
-  layer.style.transform = `translateY(${start * FILE_LINE_H}px)`;
+  layer.style.transform = `translateY(${offsets[start]}px)`;
   const frag = document.createDocumentFragment();
   for (let i = start; i < end; i++) {
     const lineNo = filteredIdx ? filteredIdx[i] : i;
     const row = document.createElement("div");
     row.className = "clash-file-line";
+    row.style.height = heights[i] + "px";
     const ln = document.createElement("span");
     ln.className = "clash-file-ln";
     ln.textContent = String(lineNo + 1);
@@ -1033,6 +1119,8 @@ export async function loadClashFile(key, { preserveScroll = false } = {}) {
         <span class="dim">${esc(j.path)} · ${j.lines} 行 · 已脱敏</span>
       </div>
       <div class="clash-file-head-tools">
+        <button type="button" class="clash-file-wrapbtn" id="clash-file-wrap"
+                aria-pressed="${state.clashFileWrap !== false}" title="长行自动换行显示">自动换行</button>
         <input type="text" class="clash-file-filter" id="clash-file-filter"
                placeholder="文件内过滤行…" value="${esc(state.clashFileFilter)}" autocomplete="off">
         <span class="clash-count" id="clash-file-match-count"></span>
@@ -1054,6 +1142,16 @@ export async function loadClashFile(key, { preserveScroll = false } = {}) {
         }, 120);
       });
     }
+    const wrapBtn = $("clash-file-wrap");
+    if (wrapBtn) {
+      wrapBtn.addEventListener("click", () => {
+        setState({ clashFileWrap: state.clashFileWrap === false });
+        wrapBtn.setAttribute("aria-pressed", String(state.clashFileWrap));
+        fileLayout = null;
+        if (viewport) viewport.scrollTop = 0;
+        renderVirtualFileWindow();
+      });
+    }
 
     if (viewport) {
       viewport.innerHTML = "";
@@ -1067,6 +1165,65 @@ export async function loadClashFile(key, { preserveScroll = false } = {}) {
       viewport.innerHTML = `<div class="clash-file-placeholder is-err">加载失败：${esc(e.message)}</div>`;
     }
   }
+}
+
+/* ── 订阅地址配置：收进抽屉，不再常驻在页面上 ── */
+function openSubscriptionDrawer() {
+  const sub = (state.clashData.quota && state.clashData.quota.subscription) || {};
+
+  const wrap = document.createElement("div");
+  wrap.className = "rule-form";
+  wrap.innerHTML = `
+    <label class="rule-field"><span>订阅 / 用户信息接口地址</span>
+      <input id="quota-sub-url" class="clash-search" placeholder="https://…/api/v1/user/… 或订阅链接" autocomplete="off">
+    </label>
+    <label class="rule-field"><span>备注名（可选）</span>
+      <input id="quota-sub-name" class="clash-search" placeholder="例如：主力机场" autocomplete="off">
+    </label>
+    <p class="cover-note">支持标准 subscription-userinfo 响应头与 JSON 接口；地址仅保存在本机，不会上传。</p>
+  `;
+  const urlInput = wrap.querySelector("#quota-sub-url");
+  const nameInput = wrap.querySelector("#quota-sub-name");
+  urlInput.value = sub.url || "";
+  nameInput.value = sub.name || "";
+
+  const saveBtn = createButton({ label: "保存并查询", variant: "primary" }).el;
+  const actions = document.createElement("div");
+  actions.className = "rule-form__actions";
+  actions.appendChild(saveBtn);
+  wrap.appendChild(actions);
+
+  const drawer = createDrawer({
+    title: "配置订阅地址",
+    placement: "right",
+    content: wrap,
+    onClose: () => { activeDrawer = null; },
+  });
+  activeDrawer = drawer;
+  drawer.open();
+
+  saveBtn.addEventListener("click", async () => {
+    const url = urlInput.value.trim();
+    const name = nameInput.value.trim();
+    if (!url) return toast.warning("请填写订阅地址");
+    saveBtn.disabled = true;
+    saveBtn.textContent = "查询中…";
+    try {
+      await saveSubscriptionApi({ url, name });
+      const quota = await fetchClash("quota", { force: true });
+      if (quota && quota.remote && quota.remote.error) {
+        toast.warning("已保存，但拉取失败：" + quota.remote.error);
+      } else {
+        toast.success("已保存并查询");
+      }
+      drawer.close();
+    } catch (e) {
+      if (!isAbortError(e)) toast.error("保存失败：" + e.message);
+    } finally {
+      saveBtn.disabled = false;
+      saveBtn.textContent = "保存并查询";
+    }
+  });
 }
 
 export function renderQuota(q) {
@@ -1109,17 +1266,11 @@ export function renderQuota(q) {
     rows,
   });
 
-  const sub = q.subscription || {};
-  const urlInput = $("quota-sub-url");
-  const nameInput = $("quota-sub-name");
-  if (urlInput && document.activeElement !== urlInput && sub.url) urlInput.value = sub.url;
-  if (nameInput && document.activeElement !== nameInput && sub.name) nameInput.value = sub.name;
-
   const r = q.remote;
   const resHost = $("quota-sub-result");
   resHost.innerHTML = "";
   if (!r) {
-    resHost.innerHTML = `<p class="cover-note">未配置订阅地址。填入订阅/用户信息接口地址后点「保存并查询」。</p>`;
+    resHost.innerHTML = `<p class="cover-note">未配置订阅地址，点击右上角「配置订阅」填写链接。</p>`;
   } else if (r.error) {
     resHost.innerHTML = `<p class="cover-note is-err">拉取失败：${esc(r.error)}</p>`;
   } else if (r.format === "userinfo") {
@@ -1304,36 +1455,24 @@ export function initClash() {
     });
   });
 
-  $("quota-sub-save").addEventListener("click", async () => {
-    const btn = $("quota-sub-save");
-    const url = $("quota-sub-url").value.trim();
-    const name = $("quota-sub-name").value.trim();
-    btn.disabled = true;
-    btn.textContent = "查询中…";
-    try {
-      await saveSubscriptionApi({ url, name });
-      const quota = await fetchClash("quota", { force: true });
-      if (quota && quota.remote && quota.remote.error) {
-        toast.warning("已保存，但拉取失败：" + quota.remote.error);
-      } else {
-        toast.success("已保存并查询");
-      }
-    } catch (e) {
-      if (!isAbortError(e)) toast.error("保存失败：" + e.message);
-    } finally {
-      btn.disabled = false;
-      btn.textContent = "保存并查询";
-    }
-  });
+  // 面板宽度变化（窗口缩放 / 侧栏切换）时重算换行布局
+  const fileViewportEl = $("clash-file-viewport");
+  if (fileViewportEl && typeof ResizeObserver !== "undefined") {
+    new ResizeObserver(() => {
+      if (!state.clashFileLines.length) return;
+      fileLayout = null;
+      renderVirtualFileWindow();
+    }).observe(fileViewportEl);
+  }
+
+  $("quota-sub-config").addEventListener("click", openSubscriptionDrawer);
 
   /* ── 测速 / 切换 / 预算：事件委托挂在面板根节点上，重绘后无需重新绑定 ── */
   const panel = $("panel-clash");
   if (panel) panel.addEventListener("click", handleClashAction);
 
-  const budgetSave = $("budget-save");
-  if (budgetSave) {
-    budgetSave.addEventListener("click", () => saveBudgetFromForm(budgetSave));
-  }
+  const budgetConfig = $("budget-config");
+  if (budgetConfig) budgetConfig.addEventListener("click", openBudgetDrawer);
 }
 
 /** 面板与抽屉共用的操作事件委托（节点测速 / 整组测速 / 切换 / 全部测速） */
