@@ -10,7 +10,7 @@ const path = require("path");
 const http = require("http");
 const os = require("os");
 const crypto = require("crypto");
-const { spawn, execFile } = require("child_process");
+const { spawn, execFile, execFileSync } = require("child_process");
 const { DatabaseSync } = require("node:sqlite");
 
 const PORT = Number(process.env.PORT || 7900);
@@ -724,28 +724,10 @@ async function poll() {
       checkAnomaly(key, proc, host, v.down, v.up, minute);
     }
 
-    // 每天清一次两天前的分钟聚合，避免表无限增长
+    // 每天清一次过期数据，避免表无限增长（另有独立定时器兜底）
     if (now - lastAggPrune > 86400000) {
       lastAggPrune = now;
-      try { db.prepare("DELETE FROM minute_agg WHERE minute < ?").run(Math.floor(now / 60000) - 2880); } catch { /* ignore */ }
-      // 连接明细保留 7 天
-      try { db.prepare("DELETE FROM conn_log WHERE last_seen < ?").run(now - 7 * 86400000); } catch { /* ignore */ }
-      // 抓包结果保留 2 天，且最多 3000 条
-      try {
-        db.prepare("DELETE FROM capture_flow WHERE ts < ?").run(now - 2 * 86400000);
-        db.prepare("DELETE FROM capture_flow WHERE id NOT IN (SELECT id FROM capture_flow ORDER BY ts DESC LIMIT 3000)").run();
-        // 同步清理超过 2 天的完整正文文件
-        if (fs.existsSync(CAPTURE_BODIES)) {
-          for (const name of fs.readdirSync(CAPTURE_BODIES)) {
-            const file = path.join(CAPTURE_BODIES, name);
-            try { if (now - fs.statSync(file).mtimeMs > 2 * 86400000) fs.unlinkSync(file); } catch { /* ignore */ }
-          }
-        }
-      } catch { /* ignore */ }
-      // 顺带清掉过期的告警冷却键
-      for (const [k, t] of alertCooldown) {
-        if (now - t > ALERT_COOLDOWN_MS * 6) alertCooldown.delete(k);
-      }
+      pruneRetention(now);
     }
 
     if (now - lastNodeRefresh > NODE_REFRESH_MS) refreshNodes();
@@ -754,6 +736,38 @@ async function poll() {
     state.lastError = e.message;
   } finally {
     polling = false;
+  }
+}
+
+/**
+ * 过期数据清理。抽成独立函数，既跟随 poll 每天触发一次，
+ * 也由启动时的定时器兜底——即使长期离线/轮询异常，保留策略仍会生效。
+ */
+function pruneRetention(now = Date.now()) {
+  // 分钟聚合保留 2 天
+  try { db.prepare("DELETE FROM minute_agg WHERE minute < ?").run(Math.floor(now / 60000) - 2880); } catch { /* ignore */ }
+  // 连接明细保留 7 天
+  try { db.prepare("DELETE FROM conn_log WHERE last_seen < ?").run(now - 7 * 86400000); } catch { /* ignore */ }
+  // 事件流保留 30 天，且最多 2000 条
+  try {
+    db.prepare("DELETE FROM events WHERE ts < ?").run(now - 30 * 86400000);
+    db.prepare("DELETE FROM events WHERE rowid NOT IN (SELECT rowid FROM events ORDER BY ts DESC LIMIT 2000)").run();
+  } catch { /* ignore */ }
+  // 抓包结果保留 2 天，且最多 3000 条
+  try {
+    db.prepare("DELETE FROM capture_flow WHERE ts < ?").run(now - 2 * 86400000);
+    db.prepare("DELETE FROM capture_flow WHERE id NOT IN (SELECT id FROM capture_flow ORDER BY ts DESC LIMIT 3000)").run();
+    // 同步清理超过 2 天的完整正文文件
+    if (fs.existsSync(CAPTURE_BODIES)) {
+      for (const name of fs.readdirSync(CAPTURE_BODIES)) {
+        const file = path.join(CAPTURE_BODIES, name);
+        try { if (now - fs.statSync(file).mtimeMs > 2 * 86400000) fs.unlinkSync(file); } catch { /* ignore */ }
+      }
+    }
+  } catch { /* ignore */ }
+  // 顺带清掉过期的告警冷却键
+  for (const [k, t] of alertCooldown) {
+    if (now - t > ALERT_COOLDOWN_MS * 6) alertCooldown.delete(k);
   }
 }
 
@@ -1288,6 +1302,82 @@ async function disableSystemProxy() {
   try { fs.unlinkSync(PROXY_BACKUP_FILE); } catch { /* ignore */ }
 }
 
+/**
+ * 同步版代理恢复，供「无法 await 的退出路径」使用：
+ * 进程收到 SIGINT/SIGTERM、或 mitmdump 崩溃时，必须立刻把 HKCU 代理写回原值，
+ * 否则浏览器会一直指向已经关闭的 127.0.0.1:8899，表现为整机断网。
+ */
+function restoreSystemProxySync() {
+  let prev = capture.proxy.prev;
+  if (!prev) {
+    try { prev = JSON.parse(fs.readFileSync(PROXY_BACKUP_FILE, "utf8")); } catch { prev = null; }
+  }
+  if (!prev) return false;
+  const run = (args) => {
+    try {
+      execFileSync("reg", args, { windowsHide: true, stdio: "ignore", timeout: 8000 });
+    } catch { /* 值本来就不存在等情况忽略 */ }
+  };
+  if (prev.ProxyEnable !== "") {
+    run(["add", PROXY_REG, "/v", "ProxyEnable", "/t", "REG_DWORD", "/d", String(prev.ProxyEnable), "/f"]);
+  } else {
+    run(["delete", PROXY_REG, "/v", "ProxyEnable", "/f"]);
+  }
+  if (prev.ProxyServer !== "") {
+    run(["add", PROXY_REG, "/v", "ProxyServer", "/t", "REG_SZ", "/d", String(prev.ProxyServer), "/f"]);
+  } else {
+    run(["delete", PROXY_REG, "/v", "ProxyServer", "/f"]);
+  }
+  if (prev.ProxyOverride !== "") {
+    run(["add", PROXY_REG, "/v", "ProxyOverride", "/t", "REG_SZ", "/d", String(prev.ProxyOverride), "/f"]);
+  } else {
+    run(["delete", PROXY_REG, "/v", "ProxyOverride", "/f"]);
+  }
+  try {
+    const script = [
+      "Add-Type -Namespace Wi -Name N -MemberDefinition '[DllImport(\"wininet.dll\", SetLastError=true)] public static extern bool InternetSetOption(IntPtr h, int o, IntPtr b, int l);';",
+      "[Wi.N]::InternetSetOption([IntPtr]::Zero,39,[IntPtr]::Zero,0) | Out-Null;",
+      "[Wi.N]::InternetSetOption([IntPtr]::Zero,37,[IntPtr]::Zero,0) | Out-Null;",
+    ].join(" ");
+    execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script],
+      { windowsHide: true, stdio: "ignore", timeout: 8000 });
+  } catch { /* 通知失败不影响代理设置本身 */ }
+  capture.proxy = { enabled: false, prev: null };
+  try { fs.unlinkSync(PROXY_BACKUP_FILE); } catch { /* ignore */ }
+  return true;
+}
+
+/** 退出前尽力停掉抓包子进程，避免它继续监听端口、继续把流量引到死代理 */
+function killCaptureChildSync() {
+  const child = capture.child;
+  if (!child || !child.pid) return;
+  try {
+    execFileSync("taskkill", ["/PID", String(child.pid), "/T", "/F"],
+      { windowsHide: true, stdio: "ignore", timeout: 8000 });
+  } catch { /* 进程可能已退出 */ }
+  capture.child = null;
+  capture.running = false;
+}
+
+let exitHooksInstalled = false;
+/** 注册 Ctrl+C / 关闭窗口 / 正常退出时的清理，保证系统代理不会留在抓包端口上 */
+function installExitHooks() {
+  if (exitHooksInstalled) return;
+  exitHooksInstalled = true;
+  const cleanup = () => {
+    try { killCaptureChildSync(); } catch { /* ignore */ }
+    try { if (capture.proxy.enabled) restoreSystemProxySync(); } catch { /* ignore */ }
+  };
+  process.on("exit", cleanup);
+  for (const sig of ["SIGINT", "SIGTERM", "SIGHUP", "SIGBREAK"]) {
+    process.on(sig, () => {
+      cleanup();
+      try { if (db && typeof db.close === "function") db.close(); } catch { /* ignore */ }
+      process.exit(0);
+    });
+  }
+}
+
 /** 从运行配置里挑一个会走代理的 select 组，优先「选择节点」 */
 function pickProxiedGroup(yaml) {
   const m = yaml.match(/proxy-groups:\s*([\s\S]*?)\nrules:/);
@@ -1417,6 +1507,12 @@ async function startCapture({ withProxy = true } = {}) {
     capture.running = false;
     capture.child = null;
     captureLog(`mitmdump 退出（code=${code}）`);
+    // 内核异常退出时系统代理仍指向已消失的 127.0.0.1:8899，会导致整机断网。
+    // 这里同步恢复抓包前的代理设置；正常停止时备份已被清掉，调用是空操作。
+    if (capture.proxy.enabled) {
+      const ok = restoreSystemProxySync();
+      if (ok) captureLog("抓包进程意外退出，已自动恢复系统代理");
+    }
   });
 
   await new Promise((r) => setTimeout(r, 1500));
@@ -2811,6 +2907,7 @@ const server = http.createServer(async (req, res) => {
 /* ══════════════════════════ 启动 ══════════════════════════ */
 
 (async function main() {
+  installExitHooks();
   pipeName = discoverPipe();
   // 上次抓包异常退出可能把系统代理留在 mitmproxy 上，启动时先恢复
   try {
@@ -2832,6 +2929,10 @@ const server = http.createServer(async (req, res) => {
   if (restored) console.log(`已恢复 ${restored} 条连接基线`);
   await poll();
   setInterval(poll, POLL_MS);
+
+  // 保留策略独立兜底：即使内核长期离线、poll 不再清理，也每小时执行一次过期数据清理
+  try { pruneRetention(); } catch { /* ignore */ }
+  setInterval(() => { try { pruneRetention(); } catch { /* ignore */ } }, 60 * 60 * 1000).unref();
 
   server.listen(PORT, "127.0.0.1", () => {
     console.log(`流量转发台 → http://127.0.0.1:${PORT}`);
