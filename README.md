@@ -17,7 +17,8 @@ node server.js
 
 ## 环境要求
 
-- Node.js **22 或更高**（用了内置的 `node:sqlite`，零第三方依赖，不需要 `npm install`）
+- Node.js **22 或更高**（用了内置的 `node:sqlite`，服务端零第三方依赖，不需要 `npm install`）
+- 前端源码在 `web/`（Vite + React），已构建产物在 `public/`，日常运行无需安装前端依赖；只有改前端时才需要 `npm install`
 - Clash Verge 正在运行，并且内核处于工作状态
 
 ## 它记录什么
@@ -28,9 +29,12 @@ node server.js
 | 进程 | 每个程序今日累计的上行/下行、涉及域名数、连接次数 |
 | 域名 | 每个目标域名今日累计消耗，来自哪些进程 |
 | 规则 | 哪条分流规则命中、落到了哪个出口。排查「为什么这个站没走代理」看这里 |
+| 统计 | 跨天趋势、时段热力图、进程/域名排行与出口分布，切换近 7 天 / 近 30 天 / 全部 |
+| Clash | 内核状态、代理组链路、节点延迟、分流规则、脱敏配置与流量余额 |
 | 台账 | 按 日/进程/域名/出口 聚合的原始记录，可按日期和关键词筛选 |
+| 抓包 | 临时开启 mitmproxy，查看请求/响应正文与头部（仅本机排障用） |
 
-快捷键 `1`–`5` 切换标签，`/` 聚焦搜索，`Esc` 清空搜索。也可以直接用 `#procs`、`#hosts` 这样的锚点打开某一页。
+快捷键 `1`–`7` 切换标签，`/` 聚焦搜索，`Esc` 清空搜索。也可以直接用 `#procs`、`#hosts` 这样的锚点打开某一页。
 
 ## 筛选
 
@@ -81,15 +85,28 @@ node server.js
 
 ## 界面
 
-界面基于 [richuff-ui](https://github.com/richuff/richuff-ui) 的设计系统：靛蓝品牌色、发丝级边框、卡片化面板、统一的间距与动效节奏。
+界面基于 [richuff-ui](https://github.com/richuff/richuff-ui) 的设计系统：靛蓝品牌色、发丝级边框、卡片化面板、统一的间距与动效节奏。前端已整体迁移到 **Vite + React**，后端 API、SQLite 数据与哈希路由格式保持不变。
 
-组件以 **vendor 形式**放在 `public/vendor/richuff-ui/`（约 136 KB，只保留 vanilla 版和图标注册表），服务端静态目录直接托管，不需要 `npm install`，也不依赖 CDN：
+目录结构：
 
-- `richuff-ui.css` — 设计令牌（颜色/字号/圆角/阴影/缓动）与 `rui-*` 组件样式
-- `vanilla/index.js` — 39 个零框架组件工厂，`app.js` 以 ESM 方式 `import`
-- `icons/lucideRegistry.js` — Lucide 图标注册表
+- `web/` — 前端源码与构建配置（Vite + React）
+  - `src/App.jsx`、`src/store.js` — 布局、哈希路由、轮询与全局状态
+  - `src/pages/` — 8 个视图：链路 / 进程 / 域名 / 规则 / 统计 / Clash / 台账 / 抓包
+  - `src/components/` — 顶栏、侧栏、抽屉、图表与基础组件
+  - `src/styles.css` — richuff-ui 没覆盖的部分：页面栅格、转发链路行、迷你流量条、响应式断点
+  - `src/vendor/richuff-ui/` — 以 vendor 形式保留的 `richuff-ui.css`、vanilla 组件与 Lucide 图标注册表
+- `public/` — 构建产物，`server.js` 直接静态托管，目录内文件不要手改
 
-`public/styles.css` 只写 richuff-ui 没覆盖的部分：页面栅格、转发链路行、迷你流量条、响应式断点。
+前端开发：
+
+```powershell
+cd web
+npm install       # 仅首次
+npm run dev       # http://localhost:5173，/api 自动代理到 127.0.0.1:7900
+npm run build     # 输出到 ../public，替换线上静态文件
+```
+
+快捷键 `1`–`7` 切换前七个视图，`/` 聚焦顶部搜索，`Esc` 清空搜索并关闭抽屉；也可以直接用 `#procs`、`#hosts` 等锚点跳到某一页。
 
 ## 它是怎么连上内核的
 
