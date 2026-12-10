@@ -1,21 +1,13 @@
-"use strict";
-
 /**
  * CSV 导出：把当前面板「已经渲染的那份数据」原样落盘。
- * 数据来源全部是 state（records / data / stats），不额外发请求，
+ * 数据来源全部来自 store（records / data / stats），不额外发请求，
  * 因此导出内容与屏幕所见严格一致。
  */
+import { toast } from "./vendor/richuff-ui/vanilla/index.js";
+import { fmtBytes, sortRows } from "./format.js";
+import { downloadCsv, stamp } from "./csv.js";
 
-import { createButton, toast } from "/vendor/richuff-ui/vanilla/index.js";
-import { $, fmtBytes } from "../utils/format.js";
-import { downloadCsv, stamp } from "../utils/csv.js";
-import { sortRows } from "../utils/table.js";
-import { state } from "../state.js";
-
-const BTN = { label: "导出 CSV", variant: "ghost", size: "sm", icon: "download" };
-
-/* 文件名里的筛选后缀，让多份导出放一起还能分清 */
-function filterTag() {
+function filterTag(state) {
   const parts = [];
   if (state.day && state.day !== "all") parts.push(state.day);
   else if (state.day === "all") parts.push("全部日期");
@@ -32,43 +24,33 @@ function bytesRow(name, up, down, extra) {
   return [name, d, u, d + u, fmtBytes(d + u), ...extra];
 }
 
-function emit(prefix, headers, rows) {
+function emit(prefix, headers, rows, state) {
   if (!rows.length) {
     toast.warning("当前没有可导出的数据");
     return;
   }
-  const name = `${prefix}${filterTag()}_${stamp()}.csv`;
+  const name = `${prefix}${filterTag(state)}_${stamp()}.csv`;
   downloadCsv(name, headers, rows);
   toast.success(`已导出 ${rows.length} 行 → ${name}`);
 }
 
-function mount(hostId, onClick) {
-  const host = $(hostId);
-  if (!host) return;
-  host.innerHTML = "";
-  host.appendChild(createButton({ ...BTN, onClick }).el);
-}
-
-/* ───────────── 进程 ───────────── */
-export function exportProcs() {
+export function exportProcs(state) {
   const d = state.data;
   if (!d) return toast.warning("数据尚未加载完成");
   const rows = sortRows(d.procs || [], state.sortProcs);
   emit("流量台账_按进程", ["进程", "下行(字节)", "上行(字节)", "总量(字节)", "总量(可读)", "域名数", "连接数"],
-    rows.map((r) => bytesRow(r.proc, r.up, r.down, [r.hosts || 0, r.hits || 0])));
+    rows.map((r) => bytesRow(r.proc, r.up, r.down, [r.hosts || 0, r.hits || 0])), state);
 }
 
-/* ───────────── 域名 ───────────── */
-export function exportHosts() {
+export function exportHosts(state) {
   const d = state.data;
   if (!d) return toast.warning("数据尚未加载完成");
   const rows = sortRows(d.hosts || [], state.sortHosts);
   emit("流量台账_按域名", ["域名", "下行(字节)", "上行(字节)", "总量(字节)", "总量(可读)", "进程数", "连接数"],
-    rows.map((r) => bytesRow(r.host, r.up, r.down, [r.procs || 0, r.hits || 0])));
+    rows.map((r) => bytesRow(r.host, r.up, r.down, [r.procs || 0, r.hits || 0])), state);
 }
 
-/* ───────────── 规则 ───────────── */
-export function exportRoutes() {
+export function exportRoutes(state) {
   const d = state.data;
   if (!d) return toast.warning("数据尚未加载完成");
   const rows = d.routes || [];
@@ -77,11 +59,10 @@ export function exportRoutes() {
       const u = Number(r.up) || 0;
       const dn = Number(r.down) || 0;
       return [r.rule || "Match", r.rule_payload || "", r.proxy || "DIRECT", dn, u, dn + u, fmtBytes(dn + u), r.hits || 0];
-    }));
+    }), state);
 }
 
-/* ───────────── 原始台账 ───────────── */
-export function exportRecords() {
+export function exportRecords(state) {
   const rows = state.records || [];
   emit(
     "流量台账_原始记录",
@@ -96,11 +77,11 @@ export function exportRecords() {
         r.last_seen ? new Date(r.last_seen).toISOString() : "",
       ];
     }),
+    state,
   );
 }
 
-/* ───────────── 统计概览（单文件多维度，首列「维度」区分） ───────────── */
-export function exportStats() {
+export function exportStats(state) {
   const s = state.stats;
   if (!s) return toast.warning("统计数据尚未加载完成");
 
@@ -121,14 +102,6 @@ export function exportStats() {
     `流量台账_统计_${s.hourLabel || "概览"}`,
     ["名称", "下行(字节)", "上行(字节)", "总量(字节)", "总量(可读)", "维度"],
     rows,
+    state,
   );
-}
-
-/* ───────────── 挂载 ───────────── */
-export function initExport() {
-  mount("export-procs", exportProcs);
-  mount("export-hosts", exportHosts);
-  mount("export-routes", exportRoutes);
-  mount("export-stats", exportStats);
-  mount("export-records", exportRecords);
 }

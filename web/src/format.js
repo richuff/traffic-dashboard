@@ -1,7 +1,3 @@
-"use strict";
-
-export const $ = (id) => document.getElementById(id);
-
 export function fmtBytesParts(n) {
   n = Number(n) || 0;
   if (n <= 0) return { num: "0", unit: "B" };
@@ -47,14 +43,6 @@ export function fmtDate(ts) {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 }
 
-export function esc(s) {
-  return String(s == null ? "" : s)
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
-}
-
 export function isDirect(proxy) {
   return !proxy || proxy === "DIRECT" || proxy === "REJECT";
 }
@@ -68,6 +56,18 @@ export function scopeDayLabel(d) {
   if (d.day === "all") return "全部日期";
   if (d.today && d.day !== d.today) return d.day;
   return "今日";
+}
+
+export function fmtRate(n) {
+  return fmtBytes(n) + "/s";
+}
+
+export function sortRows(rows, mode) {
+  const key = mode === "down" ? "down" : mode === "up" ? "up" : mode === "hits" ? "hits" : "total";
+  return rows.slice().sort((a, b) => {
+    if (key === "total") return ((b.up || 0) + (b.down || 0)) - ((a.up || 0) + (a.down || 0));
+    return (b[key] || 0) - (a[key] || 0);
+  });
 }
 
 const REGION_RULES = [

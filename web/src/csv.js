@@ -1,5 +1,3 @@
-"use strict";
-
 /**
  * CSV 导出工具。
  * - 带 UTF-8 BOM，Excel 直接打开不乱码
@@ -36,10 +34,8 @@ export function downloadCsv(filename, headers, rows) {
   const a = document.createElement("a");
   a.href = url;
   a.download = filename;
-  a.rel = "noopener";
   document.body.appendChild(a);
   a.click();
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
-  return rows.length;
 }

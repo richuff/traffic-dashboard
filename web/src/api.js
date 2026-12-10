@@ -155,7 +155,7 @@ export function closeConnApi(id) {
 }
 
 export function closeAllConnsApi() {
-  return requestJson("close", "/api/clash/close", { priority: true, method: "POST", body: { all: true } });
+  return requestJson("close-open", "/api/clash/close", { priority: true, method: "POST", body: { all: true } });
 }
 
 export function fetchBudgetApi() {
