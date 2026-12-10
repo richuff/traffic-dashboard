@@ -3,6 +3,10 @@ traffic.db
 traffic.db-shm
 traffic.db-wal
 
+# 运行配置：本机预算与订阅地址，不该进仓库
+budget.json
+subscription.json
+
 # 截图与临时产物
 _shots/
 *.png

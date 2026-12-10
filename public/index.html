@@ -1,12 +1,20 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="light">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>流量转发台 · Traffic Ledger</title>
 <link rel="stylesheet" href="/vendor/richuff-ui/richuff-ui.css">
 <link rel="stylesheet" href="/styles.css">
-<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%23eef2ff'/><path d='M7 22 L13 10 L19 22 L25 10' stroke='%234f46e5' stroke-width='2.6' fill='none' stroke-linecap='round' stroke-linejoin='round'/></svg>">
+<script>
+  try {
+    const t = localStorage.getItem("traffic-ledger-theme");
+    if (t === "dark" || t === "light") document.documentElement.dataset.theme = t;
+    else if (matchMedia("(prefers-color-scheme: dark)").matches) document.documentElement.dataset.theme = "dark";
+    else document.documentElement.dataset.theme = "light";
+  } catch {}
+</script>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%23eef2ff'/><path d='M6 21 L12 10 L18 21 L24 10' stroke='%234f46e5' stroke-width='2.6' fill='none' stroke-linecap='round' stroke-linejoin='round'/></svg>">
 </head>
 <body>
 
@@ -20,60 +28,113 @@
     </span>
     <span class="brand-text">
       <h1>流量转发台</h1>
-      <span class="brand-sub">Traffic Ledger</span>
+      <span class="brand-sub">Traffic Ledger · Signal Console</span>
     </span>
   </div>
 
   <div class="topbar-meta" id="topbar-meta"></div>
 </header>
 
-<main class="layout">
+<div class="app-shell">
 
-  <!-- ══════════ 主区 ══════════ -->
-  <section class="main-col">
+  <!-- ══════════ 左栏：按任务分组导航 ══════════ -->
+  <aside class="sidenav" id="sidenav" aria-label="主导航">
+    <nav class="nav-groups" id="tabs-host"></nav>
+    <div class="sidenav-foot">
+      <div class="sidenav-hint"><kbd>1</kbd>–<kbd>7</kbd> 切页 · <kbd>/</kbd> 搜索</div>
+    </div>
+  </aside>
 
+  <!-- ══════════ 中央主观测区 ══════════ -->
+  <main class="main-col">
+
+    <!-- 示波器式顶部读数带 -->
+    <section class="ribbon" id="signal-ribbon" aria-label="核心读数带">
+      <div class="readout is-live">
+        <div class="readout-label"><span class="pulse" id="ribbon-pulse"></span><span id="hero-label">今日下行</span></div>
+        <div class="readout-value" id="hero-down">0<small>B</small></div>
+        <div class="readout-sub mono">↑ <span id="hero-up">0 B</span> · 总计 <span id="hero-total">0 B</span></div>
+      </div>
+      <div class="readout">
+        <div class="readout-label">实时速率</div>
+        <div class="readout-value" id="rate-down">0<small>B/s</small></div>
+        <div class="readout-sub mono">↑ <span id="rate-up">0 B/s</span> · 近 10 秒</div>
+      </div>
+      <div class="readout">
+        <div class="readout-label">活跃连接</div>
+        <div class="readout-value" id="m-active">0<small>条</small></div>
+        <div class="readout-sub mono"><span id="m-procs">0</span> 进程 · <span id="m-hosts">0</span> 域名</div>
+      </div>
+      <div class="readout">
+        <div class="readout-label">采集覆盖率</div>
+        <div class="readout-value" id="cover-pct">100.0<small>%</small></div>
+        <div class="readout-sub mono">未归因 <span id="k-gap">0 B</span> · <span id="m-hits">0</span> 次</div>
+      </div>
+      <div class="readout">
+        <div class="readout-label">当前出口节点</div>
+        <div class="readout-value readout-value--text" id="ribbon-node">—</div>
+        <div class="readout-sub mono" id="ribbon-node-sub">内核连接中…</div>
+      </div>
+    </section>
+
+    <!-- 顶部筛选工具条 -->
     <div class="toolbar">
-      <div class="toolbar-tabs" id="tabs-host"></div>
       <div class="toolbar-filters" id="filters-host"></div>
     </div>
 
     <div class="filter-note" id="filter-note" hidden></div>
 
-    <!-- 转发链路 -->
+    <!-- 转发链路（Signature：链路流向图为主 + 紧凑明细表为辅） -->
     <div class="rui-card panel" id="panel-chain">
       <div class="rui-card__header panel-head">
         <div>
-          <h3 class="rui-card__title">实时转发链路</h3>
-          <p class="panel-desc">当前活跃连接，按流量排序。链路末端即出口节点——显示「直连」意味着没走代理。</p>
+          <div class="panel-title-row">
+            <h2 class="rui-card__title">实时转发链路</h2>
+            <span class="chain-summary mono" id="chain-summary">0 条链路</span>
+          </div>
+          <p class="panel-desc">进程 → 域名 → 出口节点的有向路径，线宽按流量缩放。点击任意节点可直接按该对象筛选。</p>
         </div>
-        <div class="seg" id="chain-filter">
-          <button class="seg-btn is-active" data-f="all">全部</button>
-          <button class="seg-btn" data-f="proxied">已代理</button>
-          <button class="seg-btn" data-f="direct">直连</button>
+        <div class="panel-head-tools">
+          <div class="flow-legend" aria-label="链路图例">
+            <span><i class="legend-dot is-proxy"></i>代理</span>
+            <span><i class="legend-dot is-direct"></i>直连</span>
+            <span><i class="legend-dot is-rule"></i>规则命中</span>
+            <span><i class="legend-dot is-alert"></i>异常</span>
+          </div>
+          <div class="seg" id="chain-filter">
+            <button type="button" class="seg-btn is-active" data-f="all">全部</button>
+            <button type="button" class="seg-btn" data-f="proxied">已代理</button>
+            <button type="button" class="seg-btn" data-f="direct">直连</button>
+          </div>
         </div>
       </div>
-      <div class="chain-head">
-        <span>转发路径</span>
-        <span class="ch-num">下行</span>
-        <span class="ch-num">上行</span>
-        <span class="ch-num">连接</span>
-        <span class="ch-num">持续</span>
+      <div class="rui-card__body panel-body chain-body">
+        <div class="flow-stage" id="chain-list"></div>
+        <div class="chain-detail-section" id="chain-detail-section" hidden>
+          <div class="chain-detail-head">
+            <span class="spec-sub-label">活跃链路明细</span>
+            <span class="dim mono" id="chain-detail-count"></span>
+          </div>
+          <div class="table-wrap" id="chain-detail-table"></div>
+        </div>
       </div>
-      <div class="chain-list" id="chain-list"></div>
     </div>
 
     <!-- 进程 -->
     <div class="rui-card panel is-hidden" id="panel-procs">
       <div class="rui-card__header panel-head">
         <div>
-          <h3 class="rui-card__title">按进程</h3>
-          <p class="panel-desc">每个进程在今日的累计消耗。点任意一行可按该进程继续筛选。</p>
+          <h2 class="rui-card__title">按进程</h2>
+          <p class="panel-desc">每个进程在所选日期的累计消耗。点任意一行可按该进程继续筛选。</p>
         </div>
-        <div class="seg" id="sort-procs">
-          <button class="seg-btn is-active" data-s="total">按总量</button>
-          <button class="seg-btn" data-s="down">按下行</button>
-          <button class="seg-btn" data-s="up">按上行</button>
-          <button class="seg-btn" data-s="hits">按次数</button>
+        <div class="panel-head-tools">
+          <div class="seg" id="sort-procs">
+            <button type="button" class="seg-btn is-active" data-s="total">按总量</button>
+            <button type="button" class="seg-btn" data-s="down">按下行</button>
+            <button type="button" class="seg-btn" data-s="up">按上行</button>
+            <button type="button" class="seg-btn" data-s="hits">按次数</button>
+          </div>
+          <span id="export-procs"></span>
         </div>
       </div>
       <div class="rui-card__body panel-body">
@@ -85,14 +146,17 @@
     <div class="rui-card panel is-hidden" id="panel-hosts">
       <div class="rui-card__header panel-head">
         <div>
-          <h3 class="rui-card__title">按域名</h3>
-          <p class="panel-desc">今日访问的目标域名累计消耗。点任意一行可按该域名继续筛选。</p>
+          <h2 class="rui-card__title">按域名</h2>
+          <p class="panel-desc">访问的目标域名累计消耗。点任意一行可按该域名继续筛选。</p>
         </div>
-        <div class="seg" id="sort-hosts">
-          <button class="seg-btn is-active" data-s="total">按总量</button>
-          <button class="seg-btn" data-s="down">按下行</button>
-          <button class="seg-btn" data-s="up">按上行</button>
-          <button class="seg-btn" data-s="hits">按次数</button>
+        <div class="panel-head-tools">
+          <div class="seg" id="sort-hosts">
+            <button type="button" class="seg-btn is-active" data-s="total">按总量</button>
+            <button type="button" class="seg-btn" data-s="down">按下行</button>
+            <button type="button" class="seg-btn" data-s="up">按上行</button>
+            <button type="button" class="seg-btn" data-s="hits">按次数</button>
+          </div>
+          <span id="export-hosts"></span>
         </div>
       </div>
       <div class="rui-card__body panel-body">
@@ -104,8 +168,11 @@
     <div class="rui-card panel is-hidden" id="panel-routes">
       <div class="rui-card__header panel-head">
         <div>
-          <h3 class="rui-card__title">按分流规则</h3>
+          <h2 class="rui-card__title">按分流规则</h2>
           <p class="panel-desc">哪条规则命中、落到了哪个出口。点规则标签可只看该类。</p>
+        </div>
+        <div class="panel-head-tools">
+          <span id="export-routes"></span>
         </div>
       </div>
       <div class="rui-card__body panel-body">
@@ -117,17 +184,25 @@
     <div class="rui-card panel is-hidden" id="panel-stats">
       <div class="rui-card__header panel-head">
         <div>
-          <h3 class="rui-card__title">统计概览</h3>
-          <p class="panel-desc">基于历史台账的时间趋势、进程/域名排行与出口规则分布。日期筛选仍在顶部；「全部日期」时统计近 30 天。</p>
+          <h2 class="rui-card__title">统计概览</h2>
+          <p class="panel-desc" id="stats-desc">基于历史台账的跨天时间趋势、进程/域名排行与出口规则分布。顶部选定单日时仅统计该日。</p>
         </div>
-        <div class="seg" id="stats-range">
-          <button class="seg-btn is-active" data-r="7">近 7 天</button>
-          <button class="seg-btn" data-r="30">近 30 天</button>
-          <button class="seg-btn" data-r="all">全部</button>
+        <div class="panel-head-tools">
+          <div class="seg" id="stats-range">
+            <button type="button" class="seg-btn is-active" data-r="7">近 7 天</button>
+            <button type="button" class="seg-btn" data-r="30">近 30 天</button>
+            <button type="button" class="seg-btn" data-r="all">全部</button>
+          </div>
+          <span id="export-stats"></span>
         </div>
       </div>
       <div class="rui-card__body panel-body stats-body">
         <div class="stats-kpis" id="stats-kpis"></div>
+
+        <section class="stats-block">
+          <h4 class="stats-block-title">流量趋势折线 <small>下行 / 上行对比，鼠标悬停圆点看具体数值</small></h4>
+          <div class="stats-chart stats-chart--line" id="stats-line"></div>
+        </section>
 
         <section class="stats-block">
           <h4 class="stats-block-title">每日流量趋势</h4>
@@ -135,8 +210,13 @@
         </section>
 
         <section class="stats-block">
-          <h4 class="stats-block-title">今日分时段流量</h4>
+          <h4 class="stats-block-title" id="stats-hours-title">今日分时段流量</h4>
           <div class="stats-chart stats-chart--hours" id="stats-hours"></div>
+        </section>
+
+        <section class="stats-block">
+          <h4 class="stats-block-title">时段热力图 <small>按日期 × 24 小时展示活跃流量强度</small></h4>
+          <div class="stats-heatmap-box" id="stats-heatmap"></div>
         </section>
 
         <div class="stats-grid">
@@ -167,15 +247,18 @@
     <div class="rui-card panel is-hidden" id="panel-clash">
       <div class="rui-card__header panel-head">
         <div>
-          <h3 class="rui-card__title">Clash Verge 状态</h3>
-          <p class="panel-desc">内核运行状态、代理组与节点、分流规则，以及配置文件查看。点节点组可展开全部候选。</p>
+          <h2 class="rui-card__title">Clash Verge 管理</h2>
+          <p class="panel-desc">内核运行状态、代理组完整链路、按地区分组节点与延迟排序、分流规则及脱敏配置文件。点节点组可展开候选，点节点看详情。</p>
         </div>
-        <div class="seg" id="clash-refresh">
-          <button class="seg-btn is-active" data-view="status">状态</button>
-          <button class="seg-btn" data-view="proxies">代理</button>
-          <button class="seg-btn" data-view="rules">规则</button>
-          <button class="seg-btn" data-view="files">配置文件</button>
-          <button class="seg-btn" data-view="quota">流量余额</button>
+        <div class="clash-head-actions">
+          <div class="seg" id="clash-refresh">
+            <button type="button" class="seg-btn is-active" data-view="status">状态</button>
+            <button type="button" class="seg-btn" data-view="proxies">代理</button>
+            <button type="button" class="seg-btn" data-view="rules">规则</button>
+            <button type="button" class="seg-btn" data-view="files">配置文件</button>
+            <button type="button" class="seg-btn" data-view="quota">流量余额</button>
+          </div>
+          <span id="clash-manual-refresh-host"></span>
         </div>
       </div>
       <div class="rui-card__body panel-body clash-body">
@@ -201,7 +284,20 @@
         <div class="clash-view is-hidden" id="clash-view-proxies">
           <div class="clash-toolbar">
             <input type="text" class="clash-search" id="clash-proxy-search" placeholder="搜索节点名 / 类型…" autocomplete="off">
+            <div class="seg" id="clash-proxy-mode" aria-label="节点视图模式">
+              <button type="button" class="seg-btn is-active" data-mode="grouped">按地区分组</button>
+              <button type="button" class="seg-btn" data-mode="flat">平铺表格</button>
+            </div>
+            <div class="seg" id="clash-proxy-sort" aria-label="节点排序方式">
+              <button type="button" class="seg-btn is-active" data-sort="default">默认</button>
+              <button type="button" class="seg-btn" data-sort="delay-asc">延迟↑</button>
+              <button type="button" class="seg-btn" data-sort="delay-desc">延迟↓</button>
+              <button type="button" class="seg-btn" data-sort="name">名称</button>
+            </div>
             <span class="clash-count" id="clash-proxy-count"></span>
+            <span class="clash-toolbar-actions">
+              <button type="button" class="kill-btn kill-btn--speed" id="clash-speed-all" title="对当前全部代理组逐一测速（8 并发）">全部测速</button>
+            </span>
           </div>
           <div id="clash-proxy-groups"></div>
           <section class="stats-block">
@@ -214,6 +310,9 @@
           <div class="clash-toolbar">
             <input type="text" class="clash-search" id="clash-rule-search" placeholder="搜索规则类型 / 内容 / 出口…" autocomplete="off">
             <span class="clash-count" id="clash-rule-count"></span>
+            <div class="clash-toolbar-actions">
+              <button type="button" class="rui-btn rui-btn--primary rui-btn--sm" id="clash-rule-add">添加规则</button>
+            </div>
           </div>
           <div class="table-wrap" id="clash-rules"></div>
         </div>
@@ -222,8 +321,12 @@
           <div class="clash-files-layout">
             <div class="clash-file-list" id="clash-file-list"></div>
             <div class="clash-file-view">
-              <div class="clash-file-head" id="clash-file-head"></div>
-              <pre class="clash-file-content" id="clash-file-content">选择左侧配置文件查看内容</pre>
+              <div class="clash-file-head" id="clash-file-head">
+                <span class="dim">选择左侧配置文件查看内容</span>
+              </div>
+              <div class="clash-file-viewport" id="clash-file-viewport" tabindex="0" role="region" aria-label="配置文件内容">
+                <div class="clash-file-placeholder">选择左侧配置文件查看内容</div>
+              </div>
             </div>
           </div>
         </div>
@@ -231,17 +334,39 @@
         <div class="clash-view is-hidden" id="clash-view-quota">
           <div class="clash-kpis" id="quota-kpis"></div>
           <section class="stats-block">
+            <h4 class="stats-block-title">流量预算 <small>本机台账实测消耗；超阈值时进度条变色提醒</small></h4>
+            <div class="budget-box" id="budget-box"></div>
+            <div class="quota-sub-form budget-form">
+              <label class="budget-field">
+                <span>日配额</span>
+                <input type="number" class="clash-search" id="budget-day" min="0" step="1" placeholder="0 = 不限制" autocomplete="off">
+                <em>GB</em>
+              </label>
+              <label class="budget-field">
+                <span>月配额</span>
+                <input type="number" class="clash-search" id="budget-month" min="0" step="1" placeholder="0 = 不限制" autocomplete="off">
+                <em>GB</em>
+              </label>
+              <label class="budget-field budget-field--narrow">
+                <span>告警阈值</span>
+                <input type="number" class="clash-search" id="budget-warn" min="1" max="100" step="1" placeholder="80" autocomplete="off">
+                <em>%</em>
+              </label>
+              <button type="button" class="rui-btn rui-btn--primary rui-btn--sm" id="budget-save">保存预算</button>
+            </div>
+          </section>
+          <section class="stats-block">
             <h4 class="stats-block-title">本机代理流量消耗</h4>
             <p class="panel-desc">来自台账数据库，按天聚合的真实消耗（含直连与代理）。</p>
             <div class="table-wrap" id="quota-local"></div>
           </section>
           <section class="stats-block">
             <h4 class="stats-block-title">机场订阅余额</h4>
-            <p class="panel-desc">配置订阅地址后从服务商拉取剩余流量。地址仅保存在本机，不会上传。</p>
+            <p class="panel-desc">配置订阅地址后从服务商拉取剩余流量（支持标准 subscription-userinfo 响应头与 JSON 接口）。地址仅保存在本机，不会上传。</p>
             <div class="quota-sub-form">
-              <input type="text" class="clash-search" id="quota-sub-url" placeholder="https://…/api/v1/user/… 或订阅链接">
-              <input type="text" class="clash-search" id="quota-sub-name" placeholder="备注名（可选）" style="max-width:160px">
-              <button class="rui-btn rui-btn--primary rui-btn--sm" id="quota-sub-save">保存并查询</button>
+              <input type="text" class="clash-search" id="quota-sub-url" placeholder="https://…/api/v1/user/… 或订阅链接" autocomplete="off">
+              <input type="text" class="clash-search" id="quota-sub-name" placeholder="备注名（可选）" style="max-width:160px" autocomplete="off">
+              <button type="button" class="rui-btn rui-btn--primary rui-btn--sm" id="quota-sub-save">保存并查询</button>
             </div>
             <div id="quota-sub-result"></div>
           </section>
@@ -254,8 +379,11 @@
     <div class="rui-card panel is-hidden" id="panel-records">
       <div class="rui-card__header panel-head">
         <div>
-          <h3 class="rui-card__title">原始台账</h3>
+          <h2 class="rui-card__title">原始台账</h2>
           <p class="panel-desc">按 日 / 进程 / 域名 / 出口 聚合的完整记录。顶部筛选对本页同样生效。</p>
+        </div>
+        <div class="panel-head-tools">
+          <span id="export-records"></span>
         </div>
       </div>
       <div class="rui-card__body panel-body">
@@ -263,63 +391,40 @@
       </div>
     </div>
 
-  </section>
+  </main>
 
-  <!-- ══════════ 右栏 ══════════ -->
+  <!-- ══════════ 右栏：示波器趋势 / 覆盖详情 / 事件流 ══════════ -->
   <aside class="rail">
 
-    <div class="rui-card card-hero">
+    <div class="rui-card card-spark">
+      <div class="rui-card__header">
+        <h3 class="rui-card__title">流量脉冲</h3>
+        <span class="spark-span-tag mono" id="spark-span">近 30 分钟</span>
+      </div>
       <div class="rui-card__body">
-        <div class="hero-label">今日总量</div>
-        <div class="hero-value" id="hero-total">0 B</div>
-        <div class="hero-split">
-          <div class="split-item">
-            <span class="split-key"><i class="swatch swatch-down"></i>下行</span>
-            <span class="split-val" id="hero-down">0 B</span>
-          </div>
-          <div class="split-item">
-            <span class="split-key"><i class="swatch swatch-up"></i>上行</span>
-            <span class="split-val" id="hero-up">0 B</span>
-          </div>
-        </div>
-
-        <div class="spark-wrap">
-          <div class="spark-head">
-            <span id="spark-span">近 30 分钟</span>
-            <span class="spark-legend"><i class="swatch swatch-down"></i>下行</span>
-          </div>
-          <svg class="spark" id="spark" viewBox="0 0 300 76" preserveAspectRatio="none"></svg>
-        </div>
-
-        <div class="mini-grid">
-          <div class="mini"><span class="mini-k">活跃连接</span><span class="mini-v" id="m-active">0</span></div>
-          <div class="mini"><span class="mini-k">进程</span><span class="mini-v" id="m-procs">0</span></div>
-          <div class="mini"><span class="mini-k">域名</span><span class="mini-v" id="m-hosts">0</span></div>
-          <div class="mini"><span class="mini-k">命中</span><span class="mini-v" id="m-hits">0</span></div>
+        <svg class="spark" id="spark" viewBox="0 0 300 76" preserveAspectRatio="none"></svg>
+        <div class="spark-foot">
+          <span class="spark-legend"><i class="swatch swatch-down"></i>下行脉冲</span>
+          <span class="spark-legend dim mono">2s 采样</span>
         </div>
       </div>
     </div>
 
     <div class="rui-card">
       <div class="rui-card__header">
-        <h3 class="rui-card__title">采集覆盖率</h3>
-        <b class="cover-pct" id="cover-pct">100%</b>
+        <h3 class="rui-card__title">采集诊断</h3>
+        <b class="cover-pct mono" id="cover-pct-rail">100.0%</b>
       </div>
       <div class="rui-card__body">
-        <div class="kv"><span>本次内核</span><b id="k-sess">0 B</b></div>
-        <div class="kv"><span>本次台账</span><b id="k-sess-ledger">0 B</b></div>
-        <div class="kv"><span>未归因</span><b id="k-gap">0 B</b></div>
+        <div class="rail-readout-strip">
+          <div class="rail-cell"><span>本次内核</span><b id="k-sess">0 B</b></div>
+          <div class="rail-cell"><span>本次台账</span><b id="k-sess-ledger">0 B</b></div>
+        </div>
         <div class="cover-host" id="cover-host"></div>
-        <p class="cover-note" id="cover-note">2 秒轮询看不到秒级短连接，差额即「未归因」。</p>
-      </div>
-    </div>
-
-    <div class="rui-card">
-      <div class="rui-card__header"><h3 class="rui-card__title">内核累计</h3></div>
-      <div class="rui-card__body">
-        <div class="kv"><span>今日内核</span><b id="k-daytotal">0 B</b></div>
-        <div class="kv"><span>下行</span><b id="k-down">0 B</b></div>
-        <div class="kv"><span>上行</span><b id="k-up">0 B</b></div>
+        <p class="cover-note" id="cover-note">短连接可能在两次轮询之间建立并关闭，差额即「未归因」。</p>
+        <div class="rail-divider"></div>
+        <div class="kv"><span id="k-daytotal-label">今日内核</span><b id="k-daytotal">0 B</b></div>
+        <div class="kv"><span>内核下行 / 上行</span><b class="mono"><span id="k-down">0 B</span> / <span id="k-up">0 B</span></b></div>
         <div class="kv"><span>台账已记</span><b id="k-ledger">0 B</b></div>
         <div class="kv"><span>采集轮次</span><b id="k-polls">0</b></div>
       </div>
@@ -327,7 +432,7 @@
 
     <div class="rui-card">
       <div class="rui-card__header">
-        <h3 class="rui-card__title">事件</h3>
+        <h3 class="rui-card__title">事件流</h3>
         <span class="rui-badge rui-badge--danger event-count" id="event-count" hidden>0</span>
       </div>
       <div class="rui-card__body">
@@ -336,7 +441,8 @@
     </div>
 
   </aside>
-</main>
+
+</div>
 
 <script type="module" src="/app.js"></script>
 </body>
