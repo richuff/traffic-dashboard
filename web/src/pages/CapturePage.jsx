@@ -307,17 +307,17 @@ export default function CapturePage({ active }) {
   const logText = (install.log || "") + (d.log && d.log.length ? "\n" + d.log.join("\n") : "");
 
   const flowColumns = useMemo(() => [
-    { title: "时间", width: "72px", render: (r) => <span className="cell-mono dim">{fmtTime(r.ts)}</span> },
-    { title: "方法", width: "62px", render: (r) => <span className="capture-method">{r.method}{r.wsKind === "SSE" ? " ↑" : r.wsKind === "WS" ? " ⇅" : ""}</span> },
+    { title: "时间", width: "72px", sortValue: (r) => r.ts || 0, render: (r) => <span className="cell-mono dim">{fmtTime(r.ts)}</span> },
+    { title: "方法", width: "62px", sortValue: (r) => r.method || "", render: (r) => <span className="capture-method">{r.method}{r.wsKind === "SSE" ? " ↑" : r.wsKind === "WS" ? " ⇅" : ""}</span> },
     { title: "域名", width: "150px", titleOf: (r) => r.host, render: (r) => <span className="cell-name">{r.host || "—"}</span> },
     { title: "路径", titleOf: (r) => r.path, render: (r) => <span className="cell-mono dim">{shortPath(r.path)}</span> },
     { title: "进程", width: "110px", titleOf: (r) => r.procPath || r.proc, render: (r) => <span className="cell-name dim">{r.proc || "—"}</span> },
-    { title: "状态", width: "52px", align: "right", render: (r) => <span className="cell-mono">{r.status || "—"}</span> },
+    { title: "状态", width: "52px", align: "right", sortValue: (r) => Number(r.status) || 0, render: (r) => <span className="cell-mono">{r.status || "—"}</span> },
     { title: "类型", width: "96px", titleOf: (r) => r.contentType, render: (r) => <span className="cell-mono dim">{(r.contentType || "").split(";")[0]}</span> },
-    { title: "请求", width: "64px", align: "right", render: (r) => fmtBytes(r.reqSize) },
-    { title: "响应", width: "64px", align: "right", render: (r) => fmtBytes(r.respSize) },
-    { title: "耗时", width: "58px", align: "right", render: (r) => (r.duration ? Math.round(r.duration * 1000) + " ms" : "—") },
-    { title: "★", width: "28px", align: "center", render: (r) => (r.starred ? "★" : "") },
+    { title: "请求", width: "64px", align: "right", sortValue: (r) => r.reqSize || 0, render: (r) => fmtBytes(r.reqSize) },
+    { title: "响应", width: "64px", align: "right", sortValue: (r) => r.respSize || 0, render: (r) => fmtBytes(r.respSize) },
+    { title: "耗时", width: "58px", align: "right", sortValue: (r) => r.duration || 0, render: (r) => (r.duration ? Math.round(r.duration * 1000) + " ms" : "—") },
+    { title: "★", width: "28px", align: "center", sortValue: (r) => (r.starred ? 1 : 0), render: (r) => (r.starred ? "★" : "") },
   ], []);
 
   const f = detail.data || {};

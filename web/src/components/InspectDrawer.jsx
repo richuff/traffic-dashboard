@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { Button, DataTable, Drawer, Empty, ErrorBox, PanelSkeleton } from "./ui.jsx";
+import { Button, DataTable, Empty, ErrorBox, Modal, PanelSkeleton } from "./ui.jsx";
 import { BarChart, DonutChart, LineChart, RankList } from "./charts.jsx";
 import { fetchConnsApi, fetchInspectApi } from "../api.js";
 import { fmtBytes, fmtDate, fmtTime, isAbortError, isDirect, splitNodeLabel } from "../format.js";
@@ -53,9 +53,9 @@ const liveColumns = [
     render: (r) => r.rule + (r.rulePayload ? ` (${r.rulePayload})` : ""),
     titleOf: (r) => r.rule + (r.rulePayload ? ` ${r.rulePayload}` : ""),
   },
-  { title: "上行", align: "right", render: (r) => fmtBytes(r.up) },
-  { title: "下行", align: "right", render: (r) => fmtBytes(r.down) },
-  { title: "持续", align: "right", render: (r) => fmtDuration(Date.now() - (Date.parse(r.start) || Date.now())) },
+  { title: "上行", align: "right", sortValue: (r) => r.up || 0, render: (r) => fmtBytes(r.up) },
+  { title: "下行", align: "right", sortValue: (r) => r.down || 0, render: (r) => fmtBytes(r.down) },
+  { title: "持续", align: "right", sortValue: (r) => Date.now() - (Date.parse(r.start) || Date.now()), render: (r) => fmtDuration(Date.now() - (Date.parse(r.start) || Date.now())) },
 ];
 
 const historyColumns = [
@@ -74,9 +74,9 @@ const historyColumns = [
     render: (r) => r.rule + (r.rulePayload ? ` (${r.rulePayload})` : ""),
     titleOf: (r) => r.rule + (r.rulePayload ? ` ${r.rulePayload}` : ""),
   },
-  { title: "上行", align: "right", width: "70px", render: (r) => fmtBytes(r.up) },
-  { title: "下行", align: "right", width: "70px", render: (r) => fmtBytes(r.down) },
-  { title: "持续", align: "right", width: "64px", render: (r) => fmtDuration((r.lastSeen || 0) - (r.start || 0)) },
+  { title: "上行", align: "right", width: "70px", sortValue: (r) => r.up || 0, render: (r) => fmtBytes(r.up) },
+  { title: "下行", align: "right", width: "70px", sortValue: (r) => r.down || 0, render: (r) => fmtBytes(r.down) },
+  { title: "持续", align: "right", width: "64px", sortValue: (r) => (r.lastSeen || 0) - (r.start || 0), render: (r) => fmtDuration((r.lastSeen || 0) - (r.start || 0)) },
 ];
 
 export default function InspectDrawer({ target, onClose }) {
@@ -138,7 +138,13 @@ export default function InspectDrawer({ target, onClose }) {
   const livePaths = [...new Set((conns.live || []).map((r) => r.procPath).filter(Boolean))];
 
   return (
-    <Drawer open={open} title={target ? `${target.proc} → ${target.host}` : ""} onClose={onClose}>
+    <Modal
+      open={open}
+      title={target ? `${target.proc} → ${target.host}` : ""}
+      width="1120px"
+      className="inspect-modal"
+      onClose={onClose}
+    >
       {!target ? null : (
         <div className="inspect-body">
           <div className="inspect-scope">
@@ -206,68 +212,76 @@ export default function InspectDrawer({ target, onClose }) {
                   <p className="panel-desc">连接关闭后仍可回看具体连到了哪里、传了多少；连接元数据来自内核，不含报文正文。</p>
                 </Sec>
 
-                {data.byExit && data.byExit.length ? (
-                  <Sec title="出口分布">
-                    <DonutChart
-                      rows={data.byExit}
-                      nameOf={(r) => (isDirect(r.name) ? (r.name === "REJECT" ? "REJECT" : "直连") : splitNodeLabel(r.name).main)}
-                      valueOf={(r) => (r.up || 0) + (r.down || 0)}
-                    />
-                    <div className="inspect-rank">
-                      <RankList
+                <div className="inspect-grid-2">
+                  {data.byExit && data.byExit.length ? (
+                    <Sec title="出口分布">
+                      <DonutChart
                         rows={data.byExit}
                         nameOf={(r) => (isDirect(r.name) ? (r.name === "REJECT" ? "REJECT" : "直连") : splitNodeLabel(r.name).main)}
                         valueOf={(r) => (r.up || 0) + (r.down || 0)}
-                        limit={8}
                       />
-                    </div>
-                  </Sec>
-                ) : null}
+                      <div className="inspect-rank">
+                        <RankList
+                          rows={data.byExit}
+                          nameOf={(r) => (isDirect(r.name) ? (r.name === "REJECT" ? "REJECT" : "直连") : splitNodeLabel(r.name).main)}
+                          valueOf={(r) => (r.up || 0) + (r.down || 0)}
+                          limit={8}
+                        />
+                      </div>
+                    </Sec>
+                  ) : null}
 
-                {data.byRule && data.byRule.length ? (
-                  <Sec title="命中规则">
-                    <div className="inspect-rank">
-                      <RankList rows={data.byRule} nameOf={(r) => r.name} valueOf={(r) => (r.up || 0) + (r.down || 0)} limit={8} />
-                    </div>
-                  </Sec>
-                ) : null}
+                  {(data.byRule && data.byRule.length) || (data.byNetwork && data.byNetwork.length) ? (
+                    <div className="inspect-stack">
+                      {data.byRule && data.byRule.length ? (
+                        <Sec title="命中规则">
+                          <div className="inspect-rank">
+                            <RankList rows={data.byRule} nameOf={(r) => r.name} valueOf={(r) => (r.up || 0) + (r.down || 0)} limit={8} />
+                          </div>
+                        </Sec>
+                      ) : null}
 
-                {data.byNetwork && data.byNetwork.length ? (
-                  <Sec title="网络类型">
-                    <div className="inspect-rank">
-                      <RankList rows={data.byNetwork} nameOf={(r) => r.name} valueOf={(r) => (r.up || 0) + (r.down || 0)} limit={8} />
+                      {data.byNetwork && data.byNetwork.length ? (
+                        <Sec title="网络类型">
+                          <div className="inspect-rank">
+                            <RankList rows={data.byNetwork} nameOf={(r) => r.name} valueOf={(r) => (r.up || 0) + (r.down || 0)} limit={8} />
+                          </div>
+                        </Sec>
+                      ) : null}
                     </div>
-                  </Sec>
-                ) : null}
+                  ) : null}
+                </div>
 
-                <Sec title="分钟级趋势" extra={(data.minutes || []).length ? "最近 48 小时" : ""}>
-                  {(data.minutes || []).length ? (
-                    <LineChart rows={(() => {
-                      const mins = data.minutes;
-                      const step = Math.max(1, Math.ceil(mins.length / 240));
-                      const rows = [];
-                      for (let i = 0; i < mins.length; i += step) {
-                        const m = mins[i];
-                        rows.push({ label: readableMinute(m.minute), down: m.down || 0, up: m.up || 0 });
-                      }
-                      if (rows.length && rows.length < 2) rows.push({ ...rows[0], label: rows[0].label });
-                      return rows;
-                    })()} height={150} />
-                  ) : <Empty description="这条组合最近 48 小时没有分钟级流量记录。" icon="activity" />}
-                </Sec>
-
-                {data.byDay && data.byDay.length ? (
-                  <Sec title="按天分布">
-                    <BarChart
-                      rows={data.byDay}
-                      valueOf={(r) => (r.up || 0) + (r.down || 0)}
-                      labelOf={(r) => (r.day || "").slice(5)}
-                    />
-                    <div className="inspect-rank">
-                      <RankList rows={data.byDay} nameOf={(r) => r.day} valueOf={(r) => (r.up || 0) + (r.down || 0)} limit={8} />
-                    </div>
+                <div className="inspect-grid-2">
+                  <Sec title="分钟级趋势" extra={(data.minutes || []).length ? "最近 48 小时" : ""}>
+                    {(data.minutes || []).length ? (
+                      <LineChart rows={(() => {
+                        const mins = data.minutes;
+                        const step = Math.max(1, Math.ceil(mins.length / 240));
+                        const rows = [];
+                        for (let i = 0; i < mins.length; i += step) {
+                          const m = mins[i];
+                          rows.push({ label: readableMinute(m.minute), down: m.down || 0, up: m.up || 0 });
+                        }
+                        if (rows.length && rows.length < 2) rows.push({ ...rows[0], label: rows[0].label });
+                        return rows;
+                      })()} height={150} />
+                    ) : <Empty description="这条组合最近 48 小时没有分钟级流量记录。" icon="activity" />}
                   </Sec>
-                ) : null}
+
+                  {data.byDay && data.byDay.length ? (
+                    <Sec title="按天分布">
+                      <BarChart
+                        rows={data.byDay}
+                        valueOf={(r) => (r.up || 0) + (r.down || 0)}
+                        labelOf={(r) => (r.day || "").slice(5)}
+                      />
+                      <div className="inspect-rank">
+                        <RankList rows={data.byDay} nameOf={(r) => r.day} valueOf={(r) => (r.up || 0) + (r.down || 0)} limit={8} />
+                      </div>
+                    </Sec>
+                  ) : null}
+                </div>
 
                 <Sec title="相关流量告警" extra={(data.alerts || []).length ? `${data.alerts.length} 条` : ""}>
                   {(data.alerts || []).length ? (
@@ -286,6 +300,6 @@ export default function InspectDrawer({ target, onClose }) {
           </div>
         </div>
       )}
-    </Drawer>
+    </Modal>
   );
 }

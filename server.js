@@ -1686,29 +1686,602 @@ function buildBudgetDetail(today) {
   return { ...buildBudgetStatus(today), items };
 }
 
-function reportMarkdown(kind, stats, budget) {
-  const today = stats.today;
-  const total = fmtBytes(stats.totals.total);
+function escHtml(s) {
+  return String(s ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function fmtCount(n) {
+  return Number(n || 0).toLocaleString("en-US");
+}
+
+function fmtPct(part, whole) {
+  if (!whole || whole <= 0) return "0.0%";
+  return ((part / whole) * 100).toFixed(1) + "%";
+}
+
+function fmtNowTimestamp(ts = Date.now()) {
+  const d = new Date(ts);
+  const p = (v) => String(v).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+function buildReportMeta(kind, stats) {
+  const rangeDays = kind === "weekly" ? 7 : 30;
+  const today = stats.today || dayStr(Date.now());
+  const todayMs = new Date(today + "T12:00:00").getTime();
+  const startDay = Number.isNaN(todayMs) ? today : dayStr(todayMs - (rangeDays - 1) * 86400000);
+  const days = Array.isArray(stats.days) ? stats.days : [];
+  const total = Number(stats.totals?.total) || 0;
+  const up = Number(stats.totals?.up) || 0;
+  const down = Number(stats.totals?.down) || 0;
+  const activeDays = Number(stats.totals?.days) || days.length;
+  const avgDaily = activeDays > 0 ? total / activeDays : 0;
+
+  let totalHits = 0;
+  let peakDay = null;
+  for (const d of days) {
+    const dt = (Number(d.up) || 0) + (Number(d.down) || 0);
+    totalHits += Number(d.hits) || 0;
+    if (!peakDay || dt > peakDay.total) peakDay = { day: d.day, total: dt, up: Number(d.up) || 0, down: Number(d.down) || 0 };
+  }
+
+  let directBytes = 0;
+  let proxyBytes = 0;
+  for (const p of (stats.proxies || [])) {
+    const bt = (Number(p.up) || 0) + (Number(p.down) || 0);
+    if (p.name === "直连" || p.name === "DIRECT" || p.name === "REJECT") directBytes += bt;
+    else proxyBytes += bt;
+  }
+
+  // 生成每日柱状图序列：周报固定补齐 7 天，月报展示最近 14 天（含缺失日 0 填充，节奏更直观）
+  const dayMap = new Map();
+  for (const d of days) {
+    dayMap.set(d.day, { day: d.day, up: Number(d.up) || 0, down: Number(d.down) || 0, total: (Number(d.up) || 0) + (Number(d.down) || 0) });
+  }
+  const barCount = rangeDays === 7 ? 7 : 14;
+  const series = [];
+  if (!Number.isNaN(todayMs)) {
+    for (let i = barCount - 1; i >= 0; i--) {
+      const ds = dayStr(todayMs - i * 86400000);
+      series.push(dayMap.get(ds) || { day: ds, up: 0, down: 0, total: 0 });
+    }
+  } else {
+    for (const d of days.slice(-barCount)) {
+      series.push({ day: d.day, up: Number(d.up) || 0, down: Number(d.down) || 0, total: (Number(d.up) || 0) + (Number(d.down) || 0) });
+    }
+  }
+
+  const periodTag = kind === "weekly" ? "周报 · 近 7 天" : "月报 · 近 30 天";
+  return {
+    rangeDays,
+    today,
+    startDay,
+    dateRange: `${startDay} ~ ${today}`,
+    periodTag,
+    generatedAt: fmtNowTimestamp(),
+    total,
+    up,
+    down,
+    activeDays,
+    avgDaily,
+    totalHits,
+    peakDay,
+    directBytes,
+    proxyBytes,
+    series,
+  };
+}
+
+function reportMarkdown(kind, stats, budget, title) {
+  const m = buildReportMeta(kind, stats);
+  const reportTitle = String(title || "流量转发台报告").trim() || "流量转发台报告";
   const lines = [
-    `# 流量转发台${kind === "weekly" ? "周报" : "日报"}（${today}）`,
+    `# ${reportTitle}（${m.periodTag}）`,
+    `> 统计区间：${m.dateRange} · 生成于 ${m.generatedAt}`,
     "",
-    `- 区间流量：**${total}**`,
-    `- 上行：${fmtBytes(stats.totals.up)} / 下行：${fmtBytes(stats.totals.down)}`,
-    `- 有记录天数：${stats.totals.days}`,
+    "## 核心概览",
+    `- 区间总流量：**${fmtBytes(m.total)}**（日均 ${fmtBytes(m.avgDaily)}）`,
+    `- 下行 / 上行：↓ ${fmtBytes(m.down)}（${fmtPct(m.down, m.total)}） / ↑ ${fmtBytes(m.up)}（${fmtPct(m.up, m.total)}）`,
+    `- 活跃天数 / 连接数：${m.activeDays} / ${m.rangeDays} 天 · ${fmtCount(m.totalHits)} 次命中`,
   ];
-  const top = (stats.hosts || []).slice(0, 5);
-  if (top.length) {
+  if (m.proxyBytes + m.directBytes > 0) {
+    lines.push(`- 出口结构：代理 ${fmtBytes(m.proxyBytes)}（${fmtPct(m.proxyBytes, m.proxyBytes + m.directBytes)}） / 直连 ${fmtBytes(m.directBytes)}（${fmtPct(m.directBytes, m.proxyBytes + m.directBytes)}）`);
+  }
+  if (m.peakDay && m.peakDay.total > 0) {
+    lines.push(`- 峰值日：${m.peakDay.day}（${fmtBytes(m.peakDay.total)}）`);
+  }
+
+  const hasBudget = Boolean(
+    (budget?.day?.limit > 0) || (budget?.month?.limit > 0) || (budget?.items && budget.items.length)
+  );
+  if (hasBudget) {
+    lines.push("", "## 预算消耗");
+    if (budget.day?.limit > 0) {
+      lines.push(`- 今日预算：${fmtBytes(budget.day.used)} / ${fmtBytes(budget.day.limit)}（${(budget.day.pct * 100).toFixed(1)}%）`);
+    }
+    if (budget.month?.limit > 0) {
+      lines.push(`- 本月预算（${budget.monthLabel || ""}）：${fmtBytes(budget.month.used)} / ${fmtBytes(budget.month.limit)}（${(budget.month.pct * 100).toFixed(1)}%）`);
+    }
+    for (const it of (budget.items || []).slice(0, 5)) {
+      const flag = it.level === "over" ? "[超限]" : it.level === "warn" ? "[预警]" : "[正常]";
+      lines.push(`- ${flag} ${it.type === "host" ? "域名" : "进程"} ${it.key}：${fmtBytes(it.used)} / ${fmtBytes(it.limit)}（${(it.pct * 100).toFixed(1)}%）`);
+    }
+  }
+
+  const topHosts = (stats.hosts || []).slice(0, 5);
+  if (topHosts.length) {
     lines.push("", "## 流量 Top 5 域名");
-    for (const h of top) lines.push(`- ${h.host}：${fmtBytes((h.up || 0) + (h.down || 0))}`);
+    topHosts.forEach((h, i) => {
+      const bt = (Number(h.up) || 0) + (Number(h.down) || 0);
+      lines.push(`${i + 1}. ${h.host} — ${fmtBytes(bt)}（${fmtPct(bt, m.total)}，↓ ${fmtBytes(h.down || 0)} / ↑ ${fmtBytes(h.up || 0)}）`);
+    });
   }
-  if (budget && budget.day && budget.day.limit) {
-    lines.push("", `## 日预算`, `- 已用 ${fmtBytes(budget.day.used)} / ${fmtBytes(budget.day.limit)}（${(budget.day.pct * 100).toFixed(1)}%）`);
+
+  const topProcs = (stats.procs || []).slice(0, 5);
+  if (topProcs.length) {
+    lines.push("", "## 流量 Top 5 进程");
+    topProcs.forEach((p, i) => {
+      const bt = (Number(p.up) || 0) + (Number(p.down) || 0);
+      lines.push(`${i + 1}. ${p.proc || "(未知进程)"} — ${fmtBytes(bt)}（${fmtPct(bt, m.total)}，${fmtCount(p.hits || 0)} 次）`);
+    });
   }
+
+  const topProxies = (stats.proxies || []).slice(0, 5);
+  if (topProxies.length) {
+    lines.push("", "## 出口节点分布");
+    topProxies.forEach((x, i) => {
+      const bt = (Number(x.up) || 0) + (Number(x.down) || 0);
+      lines.push(`${i + 1}. ${x.name} — ${fmtBytes(bt)}（${fmtPct(bt, m.total)}）`);
+    });
+  }
+
   return lines.join("\n");
 }
 
-/** 零依赖 SMTP 客户端：支持 SMTPS(465) / STARTTLS(587) / 明文(25) + AUTH LOGIN/PLAIN */
-function sendSmtpMail({ host, port, security = "ssl", user = "", pass = "", from = "", to = "", subject = "流量报告", text = "" }) {
+function reportHtml(kind, stats, budget, title) {
+  const m = buildReportMeta(kind, stats);
+  const reportTitle = String(title || "流量转发台报告").trim() || "流量转发台报告";
+  const SANS = "-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Microsoft YaHei',Helvetica,Arial,sans-serif";
+  const MONO = "'JetBrains Mono','Cascadia Mono',Consolas,'SFMono-Regular',Menlo,monospace";
+
+  const downPctNum = m.total > 0 ? Math.max(0, Math.min(100, (m.down / m.total) * 100)) : 50;
+  const upPctNum = m.total > 0 ? Math.max(0, 100 - downPctNum) : 50;
+  const proxyTotal = m.proxyBytes + m.directBytes;
+
+  const sectionHead = (label, rightHtml = "") => `
+    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin-bottom:10px;">
+      <tr>
+        <td width="3" style="width:3px;background-color:#4F46E5;border-radius:2px;font-size:0;line-height:0;">&nbsp;</td>
+        <td style="padding-left:8px;font-family:${SANS};font-size:12px;font-weight:700;letter-spacing:0.06em;color:#0F172A;text-transform:uppercase;">${escHtml(label)}</td>
+        ${rightHtml ? `<td align="right" style="font-family:${MONO};font-size:11px;color:#64748B;white-space:nowrap;">${rightHtml}</td>` : ""}
+      </tr>
+    </table>`;
+
+  // ── 每日趋势迷你柱状条（纯 Table，兼容 QQ 邮箱 / Outlook）──
+  const maxDayVal = m.series.reduce((mx, d) => Math.max(mx, d.total), 0);
+  const barMaxPx = 50;
+  const showAllVals = m.series.length <= 7;
+  const colWidthPct = (100 / Math.max(m.series.length, 1)).toFixed(2);
+  const barCells = m.series.map((d) => {
+    const isPeak = Boolean(m.peakDay && m.peakDay.total > 0 && d.day === m.peakDay.day);
+    const barH = maxDayVal > 0 && d.total > 0 ? Math.max(4, Math.round((d.total / maxDayVal) * barMaxPx)) : 2;
+    const barBg = d.total <= 0 ? "#E2E8F0" : isPeak ? "#4F46E5" : "#A5B4FC";
+    const lblColor = isPeak ? "#4F46E5" : "#64748B";
+    const lblWeight = isPeak ? "700" : "400";
+    const md = d.day.slice(5);
+    const valTxt = (showAllVals || isPeak) && d.total > 0 ? fmtBytes(d.total).replace(/\s+/g, "") : "&nbsp;";
+    return `
+      <td width="${colWidthPct}%" valign="bottom" align="center" style="padding:0 2px;">
+        <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
+          <tr>
+            <td align="center" style="padding-bottom:3px;font-family:${MONO};font-size:9px;font-weight:${isPeak ? "700" : "500"};color:${isPeak ? "#4F46E5" : "#64748B"};white-space:nowrap;">${valTxt === "&nbsp;" ? "&nbsp;" : escHtml(valTxt)}</td>
+          </tr>
+          <tr>
+            <td height="${barMaxPx}" valign="bottom" align="center" style="height:${barMaxPx}px;">
+              <div title="${escHtml(d.day)}: ${escHtml(fmtBytes(d.total))}" style="width:74%;max-width:26px;height:${barH}px;margin:0 auto;background-color:${barBg};border-radius:3px 3px 0 0;font-size:0;line-height:0;">&nbsp;</div>
+            </td>
+          </tr>
+          <tr>
+            <td align="center" style="padding-top:5px;font-family:${MONO};font-size:9.5px;font-weight:${lblWeight};color:${lblColor};white-space:nowrap;">${escHtml(md)}</td>
+          </tr>
+        </table>
+      </td>`;
+  }).join("");
+
+  const peakBadge = m.peakDay && m.peakDay.total > 0
+    ? `<span style="display:inline-block;padding:2px 7px;background-color:#EEF2FF;border:1px solid #C7D2FE;border-radius:999px;font-family:${MONO};font-size:10.5px;font-weight:600;color:#4F46E5;">峰值 ${escHtml(m.peakDay.day.slice(5))} · ${escHtml(fmtBytes(m.peakDay.total))}</span>`
+    : `<span style="color:#94A3B8;">暂无峰值</span>`;
+
+  const trendBlock = `
+    <tr>
+      <td style="padding:16px 22px 0 22px;">
+        <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background-color:#FFFFFF;border:1px solid #E2E8F0;border-radius:10px;">
+          <tr>
+            <td style="padding:13px 14px 12px 14px;">
+              ${sectionHead(m.rangeDays === 7 ? "近 7 日流量趋势" : "近 14 日流量趋势", peakBadge)}
+              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="table-layout:fixed;border-bottom:1px solid #F1F5F9;padding-bottom:2px;">
+                <tr>${barCells}</tr>
+              </table>
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>`;
+
+  // ── 预算进度卡片（条件展示）──
+  const renderBudgetCard = (label, b) => {
+    const pctNum = Math.min(100, Math.max(0, (Number(b.pct) || 0) * 100));
+    const pctText = ((Number(b.pct) || 0) * 100).toFixed(1) + "%";
+    const statusMap = {
+      over: { text: "已超限", color: "#E11D48", bg: "#FFF1F2", border: "#FECDD3", bar: "#E11D48" },
+      warn: { text: "预警", color: "#D97706", bg: "#FFFBEB", border: "#FDE68A", bar: "#D97706" },
+      ok: { text: "正常", color: "#047857", bg: "#ECFDF5", border: "#A7F3D0", bar: "#4F46E5" },
+    };
+    const st = statusMap[b.level] || statusMap.ok;
+    const footText = b.level === "over"
+      ? `超额 ${fmtBytes(b.over)}`
+      : `剩余 ${fmtBytes(b.remain)}`;
+    return `
+      <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background-color:#F8FAFC;border:1px solid #E2E8F0;border-radius:8px;">
+        <tr>
+          <td style="padding:10px 12px;">
+            <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
+              <tr>
+                <td style="font-family:${SANS};font-size:11.5px;font-weight:700;color:#334155;">${escHtml(label)}</td>
+                <td align="right">
+                  <span style="display:inline-block;padding:1px 7px;background-color:${st.bg};border:1px solid ${st.border};border-radius:999px;font-family:${SANS};font-size:10px;font-weight:700;color:${st.color};">${st.text} ${escHtml(pctText)}</span>
+                </td>
+              </tr>
+            </table>
+            <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin:8px 0 6px 0;background-color:#E2E8F0;border-radius:999px;overflow:hidden;">
+              <tr>
+                <td width="${pctNum.toFixed(1)}%" style="height:6px;background-color:${st.bar};border-radius:999px;font-size:0;line-height:0;">&nbsp;</td>
+                <td style="height:6px;font-size:0;line-height:0;">&nbsp;</td>
+              </tr>
+            </table>
+            <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
+              <tr>
+                <td style="font-family:${MONO};font-size:11px;color:#0F172A;font-weight:600;">${escHtml(fmtBytes(b.used))} <span style="color:#94A3B8;font-weight:400;">/ ${escHtml(fmtBytes(b.limit))}</span></td>
+                <td align="right" style="font-family:${SANS};font-size:10.5px;color:${b.level === "over" ? "#E11D48" : "#64748B"};">${escHtml(footText)}</td>
+              </tr>
+            </table>
+          </td>
+        </tr>
+      </table>`;
+  };
+
+  const hasDayBudget = Boolean(budget?.day?.limit > 0);
+  const hasMonthBudget = Boolean(budget?.month?.limit > 0);
+  const budgetItems = Array.isArray(budget?.items) ? budget.items : [];
+  let budgetBlock = "";
+  if (hasDayBudget || hasMonthBudget || budgetItems.length) {
+    let cardsRow = "";
+    if (hasDayBudget && hasMonthBudget) {
+      cardsRow = `
+        <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
+          <tr>
+            <td width="49%" valign="top">${renderBudgetCard("今日预算", budget.day)}</td>
+            <td width="2%" style="font-size:0;line-height:0;">&nbsp;</td>
+            <td width="49%" valign="top">${renderBudgetCard(`本月预算 (${budget.monthLabel || ""})`, budget.month)}</td>
+          </tr>
+        </table>`;
+    } else if (hasDayBudget) {
+      cardsRow = renderBudgetCard("今日预算", budget.day);
+    } else if (hasMonthBudget) {
+      cardsRow = renderBudgetCard(`本月预算 (${budget.monthLabel || ""})`, budget.month);
+    }
+
+    let itemsHtml = "";
+    if (budgetItems.length) {
+      const sorted = [...budgetItems].sort((a, b) => (b.pct || 0) - (a.pct || 0)).slice(0, 5);
+      const rows = sorted.map((it) => {
+        const badgeColor = it.level === "over" ? "#E11D48" : it.level === "warn" ? "#D97706" : "#047857";
+        const badgeBg = it.level === "over" ? "#FFF1F2" : it.level === "warn" ? "#FFFBEB" : "#ECFDF5";
+        const tag = it.level === "over" ? "超限" : it.level === "warn" ? "预警" : "正常";
+        return `
+          <tr>
+            <td style="padding:5px 0;border-top:1px solid #F1F5F9;font-family:${MONO};font-size:11px;color:#0F172A;word-break:break-all;">
+              <span style="display:inline-block;padding:1px 5px;margin-right:6px;background-color:#EEF2FF;border-radius:4px;font-family:${SANS};font-size:10px;color:#4F46E5;">${it.type === "host" ? "域名" : "进程"}</span>${escHtml(it.key)}
+            </td>
+            <td align="right" style="padding:5px 0;border-top:1px solid #F1F5F9;font-family:${MONO};font-size:11px;color:#475569;white-space:nowrap;">
+              ${escHtml(fmtBytes(it.used))} / ${escHtml(fmtBytes(it.limit))}
+              <span style="display:inline-block;margin-left:6px;padding:1px 6px;background-color:${badgeBg};border-radius:999px;font-family:${SANS};font-size:10px;font-weight:700;color:${badgeColor};">${tag} ${((it.pct || 0) * 100).toFixed(0)}%</span>
+            </td>
+          </tr>`;
+      }).join("");
+      itemsHtml = `
+        <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin-top:${cardsRow ? "10px" : "0"};">
+          ${rows}
+        </table>`;
+    }
+
+    budgetBlock = `
+      <tr>
+        <td style="padding:14px 22px 0 22px;">
+          <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background-color:#FFFFFF;border:1px solid #E2E8F0;border-radius:10px;">
+            <tr>
+              <td style="padding:13px 14px 13px 14px;">
+                ${sectionHead("预算消耗监控", `预警阈值 ${escHtml(budget?.warn ?? 80)}%`)}
+                ${cardsRow}
+                ${itemsHtml}
+              </td>
+            </tr>
+          </table>
+        </td>
+      </tr>`;
+  }
+
+  // ── Top 5 域名表格 ──
+  const topHosts = (stats.hosts || []).slice(0, 5);
+  const topHostsSum = topHosts.reduce((s, h) => s + (Number(h.up) || 0) + (Number(h.down) || 0), 0);
+  const hostRows = topHosts.length ? topHosts.map((h, i) => {
+    const bt = (Number(h.up) || 0) + (Number(h.down) || 0);
+    const share = m.total > 0 ? Math.min(100, (bt / m.total) * 100) : 0;
+    const rankBg = i === 0 ? "#EEF2FF" : "#F1F5F9";
+    const rankColor = i === 0 ? "#4F46E5" : "#64748B";
+    const borderTop = i === 0 ? "" : "border-top:1px solid #F1F5F9;";
+    return `
+      <tr>
+        <td width="24" valign="top" style="padding:7px 0;${borderTop}">
+          <span style="display:inline-block;width:18px;height:18px;line-height:18px;text-align:center;background-color:${rankBg};border-radius:5px;font-family:${MONO};font-size:10.5px;font-weight:700;color:${rankColor};">${i + 1}</span>
+        </td>
+        <td valign="top" style="padding:7px 10px 7px 6px;${borderTop}">
+          <div style="font-family:${MONO};font-size:12px;font-weight:600;color:#0F172A;word-break:break-all;line-height:1.35;">${escHtml(h.host || "(未知域名)")}</div>
+          <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin-top:4px;background-color:#EEF2FF;border-radius:999px;">
+            <tr>
+              <td width="${Math.max(2, share).toFixed(1)}%" style="height:4px;background-color:#4F46E5;border-radius:999px;font-size:0;line-height:0;">&nbsp;</td>
+              <td style="height:4px;font-size:0;line-height:0;">&nbsp;</td>
+            </tr>
+          </table>
+        </td>
+        <td valign="top" align="right" style="padding:7px 10px 7px 0;${borderTop}font-family:${MONO};font-size:10.5px;white-space:nowrap;line-height:1.45;">
+          <span style="color:#4F46E5;">↓ ${escHtml(fmtBytes(h.down || 0))}</span><br/>
+          <span style="color:#EA580C;">↑ ${escHtml(fmtBytes(h.up || 0))}</span>
+        </td>
+        <td valign="top" align="right" style="padding:7px 0;${borderTop}font-family:${MONO};white-space:nowrap;line-height:1.4;">
+          <div style="font-size:12px;font-weight:700;color:#0F172A;">${escHtml(fmtBytes(bt))}</div>
+          <div style="font-size:10.5px;color:#64748B;">${escHtml(fmtPct(bt, m.total))}</div>
+        </td>
+      </tr>`;
+  }).join("") : `
+      <tr>
+        <td style="padding:12px 0;text-align:center;font-family:${SANS};font-size:12px;color:#94A3B8;">本统计周期内暂无域名流量记录</td>
+      </tr>`;
+
+  // ── Top 5 进程（左栏） ──
+  const topProcs = (stats.procs || []).slice(0, 5);
+  const procRows = topProcs.length ? topProcs.map((p, i) => {
+    const bt = (Number(p.up) || 0) + (Number(p.down) || 0);
+    const share = m.total > 0 ? Math.min(100, (bt / m.total) * 100) : 0;
+    const borderTop = i === 0 ? "" : "border-top:1px solid #F1F5F9;";
+    return `
+      <tr>
+        <td style="padding:6px 0;${borderTop}">
+          <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
+            <tr>
+              <td style="font-family:${MONO};font-size:11.5px;font-weight:600;color:#0F172A;word-break:break-all;">${escHtml(p.proc || "(未知进程)")}</td>
+              <td align="right" style="padding-left:6px;font-family:${MONO};font-size:11.5px;font-weight:700;color:#0F172A;white-space:nowrap;">${escHtml(fmtBytes(bt))}</td>
+            </tr>
+            <tr>
+              <td style="padding-top:3px;">
+                <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background-color:#EEF2FF;border-radius:999px;">
+                  <tr>
+                    <td width="${Math.max(2, share).toFixed(1)}%" style="height:4px;background-color:#6366F1;border-radius:999px;font-size:0;line-height:0;">&nbsp;</td>
+                    <td style="height:4px;font-size:0;line-height:0;">&nbsp;</td>
+                  </tr>
+                </table>
+              </td>
+              <td align="right" style="padding-top:3px;padding-left:6px;font-family:${MONO};font-size:10px;color:#64748B;white-space:nowrap;">${escHtml(fmtCount(p.hits || 0))} 次 · ${escHtml(fmtPct(bt, m.total))}</td>
+            </tr>
+          </table>
+        </td>
+      </tr>`;
+  }).join("") : `<tr><td style="padding:12px 0;text-align:center;font-size:12px;color:#94A3B8;">暂无进程记录</td></tr>`;
+
+  // ── 出口节点分布（右栏） ──
+  const topProxies = (stats.proxies || []).slice(0, 5);
+  const proxyRows = topProxies.length ? topProxies.map((x, i) => {
+    const bt = (Number(x.up) || 0) + (Number(x.down) || 0);
+    const share = m.total > 0 ? Math.min(100, (bt / m.total) * 100) : 0;
+    const isDirect = x.name === "直连" || x.name === "DIRECT" || x.name === "REJECT";
+    const barColor = isDirect ? "#94A3B8" : "#4F46E5";
+    const trackColor = isDirect ? "#F1F5F9" : "#EEF2FF";
+    const tagBg = isDirect ? "#F1F5F9" : "#EEF2FF";
+    const tagColor = isDirect ? "#475569" : "#4F46E5";
+    const displayName = x.name === "直连" ? "本地直连" : x.name;
+    const borderTop = i === 0 ? "" : "border-top:1px solid #F1F5F9;";
+    return `
+      <tr>
+        <td style="padding:6px 0;${borderTop}">
+          <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
+            <tr>
+              <td style="font-family:${SANS};font-size:11.5px;font-weight:600;color:#0F172A;word-break:break-all;">
+                <span style="display:inline-block;padding:0 5px;margin-right:5px;background-color:${tagBg};border-radius:4px;font-size:9.5px;font-weight:700;color:${tagColor};line-height:15px;">${isDirect ? "直连" : "代理"}</span>${escHtml(displayName)}
+              </td>
+              <td align="right" style="padding-left:6px;font-family:${MONO};font-size:11.5px;font-weight:700;color:#0F172A;white-space:nowrap;">${escHtml(fmtBytes(bt))}</td>
+            </tr>
+            <tr>
+              <td style="padding-top:3px;">
+                <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background-color:${trackColor};border-radius:999px;">
+                  <tr>
+                    <td width="${Math.max(2, share).toFixed(1)}%" style="height:4px;background-color:${barColor};border-radius:999px;font-size:0;line-height:0;">&nbsp;</td>
+                    <td style="height:4px;font-size:0;line-height:0;">&nbsp;</td>
+                  </tr>
+                </table>
+              </td>
+              <td align="right" style="padding-top:3px;padding-left:6px;font-family:${MONO};font-size:10px;color:#64748B;white-space:nowrap;">${escHtml(fmtPct(bt, m.total))}</td>
+            </tr>
+          </table>
+        </td>
+      </tr>`;
+  }).join("") : `<tr><td style="padding:12px 0;text-align:center;font-size:12px;color:#94A3B8;">暂无出口记录</td></tr>`;
+
+  const preheader = `区间总流量 ${fmtBytes(m.total)}（↓ ${fmtBytes(m.down)} / ↑ ${fmtBytes(m.up)}），活跃 ${m.activeDays} 天${m.peakDay && m.peakDay.total > 0 ? `，峰值 ${m.peakDay.day.slice(5)} ${fmtBytes(m.peakDay.total)}` : ""}。`;
+
+  return `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1.0" />
+<title>${escHtml(reportTitle)}</title>
+</head>
+<body style="margin:0;padding:0;background-color:#F8FAFC;font-family:${SANS};color:#0F172A;-webkit-font-smoothing:antialiased;">
+  <div style="display:none;max-height:0;overflow:hidden;font-size:1px;line-height:1px;color:#F8FAFC;opacity:0;">${escHtml(preheader)}</div>
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background-color:#F8FAFC;padding:20px 10px;">
+    <tr>
+      <td align="center">
+        <table role="presentation" width="640" cellpadding="0" cellspacing="0" border="0" style="width:100%;max-width:640px;background-color:#FFFFFF;border:1px solid #E2E8F0;border-radius:14px;overflow:hidden;">
+          <!-- 顶部品牌色带 -->
+          <tr>
+            <td style="height:4px;background-color:#4F46E5;font-size:0;line-height:0;">&nbsp;</td>
+          </tr>
+
+          <!-- Header Banner -->
+          <tr>
+            <td style="padding:18px 22px 16px 22px;background-color:#F8FAFC;border-bottom:1px solid #E2E8F0;">
+              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
+                <tr>
+                  <td valign="top">
+                    <div style="font-family:${MONO};font-size:10px;font-weight:700;letter-spacing:0.12em;color:#4F46E5;text-transform:uppercase;">TRAFFIC LEDGER · 流量转发台</div>
+                    <div style="margin-top:5px;font-family:${SANS};font-size:19px;font-weight:700;color:#0F172A;line-height:1.3;">
+                      ${escHtml(reportTitle)}
+                      <span style="display:inline-block;vertical-align:middle;margin-left:8px;padding:2px 8px;background-color:#EEF2FF;border:1px solid #C7D2FE;border-radius:999px;font-size:10.5px;font-weight:600;color:#4F46E5;">${escHtml(m.periodTag)}</span>
+                    </div>
+                  </td>
+                  <td valign="top" align="right" style="padding-left:12px;white-space:nowrap;">
+                    <div style="font-family:${MONO};font-size:11.5px;font-weight:700;color:#0F172A;">${escHtml(m.dateRange)}</div>
+                    <div style="margin-top:4px;font-family:${MONO};font-size:10.5px;color:#64748B;">生成于 ${escHtml(m.generatedAt)}</div>
+                  </td>
+                </tr>
+              </table>
+            </td>
+          </tr>
+
+          <!-- 核心 KPI 四格横排 -->
+          <tr>
+            <td style="padding:18px 22px 0 22px;">
+              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background-color:#F8FAFC;border:1px solid #E2E8F0;border-radius:10px;table-layout:fixed;">
+                <tr>
+                  <td width="25%" valign="top" style="padding:12px 12px;border-right:1px solid #E2E8F0;">
+                    <div style="font-size:10.5px;font-weight:600;color:#64748B;">区间总流量</div>
+                    <div style="margin-top:4px;font-family:${MONO};font-size:16.5px;font-weight:700;color:#0F172A;white-space:nowrap;">${escHtml(fmtBytes(m.total))}</div>
+                    <div style="margin-top:3px;font-family:${MONO};font-size:10.5px;color:#64748B;">日均 ${escHtml(fmtBytes(m.avgDaily))}</div>
+                  </td>
+                  <td width="25%" valign="top" style="padding:12px 12px;border-right:1px solid #E2E8F0;">
+                    <div style="font-size:10.5px;font-weight:600;color:#64748B;">↓ 下行流量</div>
+                    <div style="margin-top:4px;font-family:${MONO};font-size:16.5px;font-weight:700;color:#4F46E5;white-space:nowrap;">${escHtml(fmtBytes(m.down))}</div>
+                    <div style="margin-top:3px;font-family:${MONO};font-size:10.5px;color:#4F46E5;">占比 ${escHtml(fmtPct(m.down, m.total))}</div>
+                  </td>
+                  <td width="25%" valign="top" style="padding:12px 12px;border-right:1px solid #E2E8F0;">
+                    <div style="font-size:10.5px;font-weight:600;color:#64748B;">↑ 上行流量</div>
+                    <div style="margin-top:4px;font-family:${MONO};font-size:16.5px;font-weight:700;color:#EA580C;white-space:nowrap;">${escHtml(fmtBytes(m.up))}</div>
+                    <div style="margin-top:3px;font-family:${MONO};font-size:10.5px;color:#EA580C;">占比 ${escHtml(fmtPct(m.up, m.total))}</div>
+                  </td>
+                  <td width="25%" valign="top" style="padding:12px 12px;">
+                    <div style="font-size:10.5px;font-weight:600;color:#64748B;">活跃 / 命中</div>
+                    <div style="margin-top:4px;font-family:${MONO};font-size:16.5px;font-weight:700;color:#0F172A;white-space:nowrap;">${m.activeDays}<span style="font-size:12px;font-weight:400;color:#94A3B8;">/${m.rangeDays}天</span></div>
+                    <div style="margin-top:3px;font-family:${MONO};font-size:10.5px;color:#64748B;">${escHtml(fmtCount(m.totalHits))} 次</div>
+                  </td>
+                </tr>
+              </table>
+
+              <!-- 下行/上行比例条 + 代理/直连摘要条 -->
+              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin-top:10px;background-color:#EA580C;border-radius:999px;overflow:hidden;">
+                <tr>
+                  <td width="${downPctNum.toFixed(1)}%" style="height:5px;background-color:#4F46E5;font-size:0;line-height:0;">&nbsp;</td>
+                  <td width="${upPctNum.toFixed(1)}%" style="height:5px;background-color:#EA580C;font-size:0;line-height:0;">&nbsp;</td>
+                </tr>
+              </table>
+              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin-top:6px;">
+                <tr>
+                  <td style="font-family:${MONO};font-size:10.5px;color:#475569;">
+                    <span style="display:inline-block;width:7px;height:7px;border-radius:50%;background-color:#4F46E5;vertical-align:middle;margin-right:4px;"></span><span style="color:#4F46E5;font-weight:600;">↓ 下行 ${downPctNum.toFixed(1)}%</span>
+                    &nbsp;&nbsp;
+                    <span style="display:inline-block;width:7px;height:7px;border-radius:50%;background-color:#EA580C;vertical-align:middle;margin-right:4px;"></span><span style="color:#EA580C;font-weight:600;">↑ 上行 ${upPctNum.toFixed(1)}%</span>
+                  </td>
+                  <td align="right" style="font-family:${MONO};font-size:10.5px;color:#64748B;">
+                    代理 <strong style="color:#334155;">${escHtml(fmtBytes(m.proxyBytes))}</strong> (${escHtml(fmtPct(m.proxyBytes, proxyTotal))}) · 直连 ${escHtml(fmtBytes(m.directBytes))} (${escHtml(fmtPct(m.directBytes, proxyTotal))})
+                  </td>
+                </tr>
+              </table>
+            </td>
+          </tr>
+
+          <!-- 每日趋势柱状条 -->
+          ${trendBlock}
+
+          <!-- 预算消耗 -->
+          ${budgetBlock}
+
+          <!-- Top 5 域名 -->
+          <tr>
+            <td style="padding:14px 22px 0 22px;">
+              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background-color:#FFFFFF;border:1px solid #E2E8F0;border-radius:10px;">
+                <tr>
+                  <td style="padding:13px 14px 10px 14px;">
+                    ${sectionHead("流量 TOP 5 域名", topHosts.length ? `Top 5 占总流量 ${escHtml(fmtPct(topHostsSum, m.total))}` : "")}
+                    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
+                      ${hostRows}
+                    </table>
+                  </td>
+                </tr>
+              </table>
+            </td>
+          </tr>
+
+          <!-- Top 5 进程 + 出口节点分布 双栏并排 -->
+          <tr>
+            <td style="padding:14px 22px 18px 22px;">
+              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
+                <tr>
+                  <td width="49%" valign="top" style="background-color:#FFFFFF;border:1px solid #E2E8F0;border-radius:10px;padding:13px 14px 10px 14px;">
+                    ${sectionHead("TOP 5 进程")}
+                    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
+                      ${procRows}
+                    </table>
+                  </td>
+                  <td width="2%" style="font-size:0;line-height:0;">&nbsp;</td>
+                  <td width="49%" valign="top" style="background-color:#FFFFFF;border:1px solid #E2E8F0;border-radius:10px;padding:13px 14px 10px 14px;">
+                    ${sectionHead("出口节点分布")}
+                    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
+                      ${proxyRows}
+                    </table>
+                  </td>
+                </tr>
+              </table>
+            </td>
+          </tr>
+
+          <!-- Footer -->
+          <tr>
+            <td style="padding:12px 22px;background-color:#F8FAFC;border-top:1px solid #E2E8F0;">
+              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
+                <tr>
+                  <td style="font-family:${SANS};font-size:11px;color:#64748B;">
+                    <strong style="color:#334155;">流量转发台 · Traffic Ledger</strong> · 本机 Clash Verge / Mihomo 实时统计口径
+                  </td>
+                  <td align="right" style="font-family:${MONO};font-size:10.5px;color:#94A3B8;white-space:nowrap;">
+                    ${escHtml(m.periodTag)} · ${escHtml(m.today)}
+                  </td>
+                </tr>
+              </table>
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>`;
+}
+
+/** 零依赖 SMTP 客户端：支持 SMTPS(465) / STARTTLS(587) / 明文(25) + AUTH LOGIN/PLAIN + multipart/alternative */
+function sendSmtpMail({ host, port, security = "ssl", user = "", pass = "", from = "", to = "", subject = "流量报告", text = "", html = "" }) {
   return new Promise((resolve, reject) => {
     const cleanHost = String(host || "").trim();
     if (!cleanHost) return reject(new Error("请填写 SMTP 服务器地址"));
@@ -1825,20 +2398,49 @@ function sendSmtpMail({ host, port, security = "ssl", user = "", pass = "", from
 
       const safeSubj = String(subject || "流量报告").replace(/[\r\n]+/g, " ").trim();
       const b64Subj = `=?UTF-8?B?${Buffer.from(safeSubj, "utf8").toString("base64")}?=`;
-      const b64Body = Buffer.from(String(text || ""), "utf8").toString("base64").replace(/.{1,76}/g, "$&\r\n");
+      const wrapB64 = (str) => Buffer.from(String(str || ""), "utf8").toString("base64").replace(/.{1,76}/g, "$&\r\n");
       const msgId = `<${Date.now()}.${crypto.randomBytes(6).toString("hex")}@traffic-dashboard.local>`;
-      const headers = [
+      const baseHeaders = [
         `From: <${fromAddr}>`,
         `To: ${toList.map((a) => `<${a}>`).join(", ")}`,
         `Subject: ${b64Subj}`,
         `Date: ${new Date().toUTCString()}`,
         `Message-ID: ${msgId}`,
         "MIME-Version: 1.0",
-        "Content-Type: text/plain; charset=UTF-8",
-        "Content-Transfer-Encoding: base64",
-      ].join("\r\n");
+      ];
 
-      sock.write(`${headers}\r\n\r\n${b64Body}.\r\n`, "utf8");
+      let rawMessage = "";
+      if (html) {
+        const boundary = `----=_TrafficLedger_${Date.now()}_${crypto.randomBytes(6).toString("hex")}`;
+        const headers = [
+          ...baseHeaders,
+          `Content-Type: multipart/alternative; boundary="${boundary}"`,
+        ].join("\r\n");
+        const parts = [
+          `--${boundary}`,
+          "Content-Type: text/plain; charset=UTF-8",
+          "Content-Transfer-Encoding: base64",
+          "",
+          wrapB64(text),
+          `--${boundary}`,
+          "Content-Type: text/html; charset=UTF-8",
+          "Content-Transfer-Encoding: base64",
+          "",
+          wrapB64(html),
+          `--${boundary}--`,
+          "",
+        ].join("\r\n");
+        rawMessage = `${headers}\r\n\r\n${parts}.\r\n`;
+      } else {
+        const headers = [
+          ...baseHeaders,
+          "Content-Type: text/plain; charset=UTF-8",
+          "Content-Transfer-Encoding: base64",
+        ].join("\r\n");
+        rawMessage = `${headers}\r\n\r\n${wrapB64(text)}.\r\n`;
+      }
+
+      sock.write(rawMessage, "utf8");
       await cmd(null, 250);
       try { await cmd("QUIT", [221, 250]); } catch {}
       done(null, { ok: true });
@@ -1848,9 +2450,12 @@ function sendSmtpMail({ host, port, security = "ssl", user = "", pass = "", from
 
 async function pushReport() {
   const cfg = readReports();
-  const stats = buildStats({ range: cfg.days === 7 ? "7" : "30" });
+  const kind = cfg.days === 7 ? "weekly" : "monthly";
+  const stats = buildStats({ range: cfg.days === 7 ? "7" : "30", day: "all" });
   const budget = buildBudgetDetail();
-  const text = reportMarkdown(cfg.days === 7 ? "weekly" : "daily", stats, budget);
+  const title = cfg.title || "流量报告";
+  const text = reportMarkdown(kind, stats, budget, title);
+  const html = reportHtml(kind, stats, budget, title);
   const targets = cfg.targets || [];
   const results = [];
   for (const t of targets) {
@@ -1865,9 +2470,9 @@ async function pushReport() {
           body: JSON.stringify({ chat_id: chat, text, parse_mode: "Markdown" }),
         });
       } else if (type === "bark") {
-        await fetch(`${String(t.url || "").replace(/\/$/, "")}/${encodeURIComponent(cfg.title || "流量报告")}`, {
+        await fetch(`${String(t.url || "").replace(/\/$/, "")}/${encodeURIComponent(title)}`, {
           method: "POST", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ body: text, title: cfg.title || "流量报告" }),
+          body: JSON.stringify({ body: text, title }),
         });
       } else if (type === "email") {
         await sendSmtpMail({
@@ -1878,8 +2483,9 @@ async function pushReport() {
           pass: t.pass,
           from: t.from,
           to: t.to,
-          subject: cfg.title || "流量报告",
+          subject: title,
           text,
+          html,
         });
       }
       results.push({ type, ok: true });
@@ -1887,7 +2493,7 @@ async function pushReport() {
       results.push({ type, ok: false, error: e.message });
     }
   }
-  return { ok: results.every((r) => r.ok), results, text };
+  return { ok: results.every((r) => r.ok), results, text, html };
 }
 
 function captureBodyFile(id, kind) {
@@ -2383,18 +2989,20 @@ function localDateKey(ts = Date.now()) {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
 }
 
-function iKuuuCandidateDomains() {
-  // 订阅地址里的域名优先（用户实际使用的站点），随后是候选域名。
+function iKuuuCandidateDomains(preferred) {
+  // 已知可用域名优先（上次签到成功的域名），其次是订阅地址里的域名，最后是候选域名。
   const bases = [];
+  const push = (b) => { const v = String(b || "").trim().replace(/\/+$/, ""); if (v && !bases.includes(v)) bases.push(v); };
+  push(preferred);
   try {
     const sub = readSubscription();
     if (sub.url) {
       const host = new URL(sub.url).hostname.replace(/^www\./, "");
       const m = host.match(/ikuuu\.[a-z.]+/i);
-      if (m) bases.push("https://" + m[0].toLowerCase());
+      if (m) push("https://" + m[0].toLowerCase());
     }
   } catch { /* ignore */ }
-  for (const b of IKUUU_DOMAINS) if (!bases.includes(b)) bases.push(b);
+  for (const b of IKUUU_DOMAINS) push(b);
   return bases;
 }
 
@@ -2412,46 +3020,103 @@ function normalizeCookie(raw) {
     .join("; ");
 }
 
+// iKuuu 登录态真正需要的字段（界面按这个顺序拆成输入框）
+const IKUUU_COOKIE_FIELDS = [
+  { name: "email", label: "邮箱", required: false, hint: "登录邮箱，可留空" },
+  { name: "uid", label: "uid", required: true, hint: "用户 ID" },
+  { name: "key", label: "key", required: true, hint: "登录密钥（敏感）", secret: true },
+  { name: "ip", label: "ip", required: true, hint: "登录时记录的 IP" },
+  { name: "expire_in", label: "expire_in", required: true, hint: "过期时间戳，缺它会一直跳登录页" },
+  { name: "PHPSESSID", label: "PHPSESSID", required: false, hint: "会话 ID，可留空", secret: true },
+  { name: "session_version", label: "session_version", required: false, hint: "通常为 0" },
+];
+
+// 把 Cookie 字符串拆成 { email, uid, key, ... , extra }，未知的键归到 extra。
+function parseCookieFields(raw) {
+  const out = {};
+  const extra = [];
+  const known = new Set(IKUUU_COOKIE_FIELDS.map((f) => f.name.toLowerCase()));
+  for (const part of String(raw || "").split(";")) {
+    const s = part.trim();
+    const i = s.indexOf("=");
+    if (i <= 0) continue;
+    const name = s.slice(0, i).trim();
+    const value = s.slice(i + 1).trim();
+    if (known.has(name.toLowerCase())) {
+      const canonical = IKUUU_COOKIE_FIELDS.find((f) => f.name.toLowerCase() === name.toLowerCase()).name;
+      out[canonical] = value;
+    } else {
+      extra.push(name + "=" + value);
+    }
+  }
+  if (extra.length) out.__extra = extra.join("; ");
+  return out;
+}
+
+// 前端提交的是多个输入框，这里拼回标准 Cookie 串。
+function buildCookieFromFields(fields) {
+  const parts = [];
+  for (const f of IKUUU_COOKIE_FIELDS) {
+    const v = fields && fields[f.name] != null ? String(fields[f.name]).trim() : "";
+    if (v) parts.push(f.name + "=" + v);
+  }
+  const extra = fields && fields.__extra ? normalizeCookie(fields.__extra) : "";
+  if (extra) parts.push(extra);
+  return parts.join("; ");
+}
+
 // 判断这段 Cookie 是否真的处于登录态。返回 { authed, status, hint }
 async function probeIkuuuCookie(cookie) {
   const ck = normalizeCookie(cookie);
   if (!ck) return { authed: false, hint: "Cookie 为空" };
-  const hasSession = /(^|;\s*)(PHPSESSID|session)=/i.test(ck);
-  let last = null;
-  for (const base of iKuuuCandidateDomains()) {
-    try {
-      const res = await fetch(base + "/user", {
-        headers: { Cookie: ck, "User-Agent": IKUUU_UA, Accept: "text/html,*/*" },
-        redirect: "manual",
-        signal: AbortSignal.timeout(8000),
-      });
-      const loc = res.headers.get("location") || "";
-      if (res.status >= 300 && res.status < 400) {
-        last = { authed: false, status: res.status, hint: base + " 跳转到 " + (loc || "未知地址") };
-        continue;
+  // iKuuu 的登录态靠 expire_in + key + uid 三项；缺 expire_in 时 /user 会 302 到登录页。
+  const missing = ["uid", "key", "ip", "expire_in"].filter((n) => !new RegExp(`(^|;\\s*)${n}=`, "i").test(ck));
+  let preferred = null;
+  try { preferred = readCheckin().lastDomain || null; } catch { /* ignore */ }
+  const notes = [];
+  let sawLoginRedirect = false;
+  // 每个域名最多试 2 次：第一次失败多为网络抖动（DNS/ECONNRESET），不该直接判未登录。
+  for (const base of iKuuuCandidateDomains(preferred)) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const res = await fetch(base + "/user", {
+          headers: { Cookie: ck, "User-Agent": IKUUU_UA, Accept: "text/html,*/*" },
+          redirect: "manual",
+          signal: AbortSignal.timeout(8000),
+        });
+        const loc = res.headers.get("location") || "";
+        if (res.status >= 300 && res.status < 400) {
+          sawLoginRedirect = true;
+          notes.push(base + " 跳转 " + (loc || "未知地址"));
+          break; // 这个域名明确要求登录，不必重试
+        }
+        if (res.status !== 200) {
+          notes.push(base + " HTTP " + res.status);
+          if (res.status >= 500) { await sleep(400); continue; }
+          break;
+        }
+        const html = await res.text();
+        // 拿到的是「最新域名」导航页，说明该域名不承载用户中心。
+        if (/iKuuuVPN最新域名/.test(html)) {
+          notes.push(base + " 是域名导航页");
+          break;
+        }
+        return { authed: true, status: 200, domain: base, missing };
+      } catch (e) {
+        notes.push(base + " " + (e.message || "网络错误"));
+        if (attempt === 0) await sleep(400);
       }
-      if (res.status !== 200) {
-        last = { authed: false, status: res.status, hint: base + " 返回 HTTP " + res.status };
-        continue;
-      }
-      const html = await res.text();
-      // 拿到的是「最新域名」导航页，说明该域名不承载用户中心。
-      if (/iKuuuVPN最新域名/.test(html)) {
-        last = { authed: false, status: 200, hint: base + " 只是域名导航页" };
-        continue;
-      }
-      if (/\/auth\/login|name=["']?email["']?/i.test(html) && !/退出登录|logout|checkin/i.test(html)) {
-        last = { authed: false, status: 200, hint: base + " 显示登录表单" };
-        continue;
-      }
-      return { authed: true, status: 200, domain: base, hasSession };
-    } catch (e) {
-      last = { authed: false, status: 0, hint: base + " " + e.message };
     }
   }
-  const hintParts = [last ? last.hint : "无可用域名"];
-  if (!hasSession) hintParts.push("Cookie 里缺少 PHPSESSID，请在开发者工具里复制包含 PHPSESSID 的完整 Cookie");
-  return { authed: false, status: last ? last.status : 0, hint: hintParts.join("；") };
+  const hints = [];
+  if (notes.length) hints.push(notes.slice(0, 3).join("；"));
+  if (missing.length) hints.push("缺少 " + missing.join(" / ") + "，请复制浏览器里完整的 Cookie（需要 expire_in）");
+  else if (!sawLoginRedirect && notes.length) hints.unshift("网络暂时不通，未能完成校验");
+  return { authed: false, status: 0, hint: hints.join("；"), missing, transient: !sawLoginRedirect && !missing.length };
+}
+
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
 }
 
 function isLoginRequiredText(s) {
@@ -3740,6 +4405,8 @@ const server = http.createServer(async (req, res) => {
           return json(res, 200, {
             configured: Boolean(cfg.cookie && cfg.cookie.trim()),
             cookieMasked: cfg.cookie ? String(cfg.cookie).slice(0, 8) + "…" : "",
+            cookieFields: cfg.cookie ? parseCookieFields(cfg.cookie) : {},
+            cookieFieldMeta: IKUUU_COOKIE_FIELDS,
             cookieProbe: cfg.cookieProbe || null,
             lastSuccessDay: cfg.lastSuccessDay || null,
             manualDay: cfg.manualDay || null,
@@ -3753,17 +4420,26 @@ const server = http.createServer(async (req, res) => {
           const obj = await readJsonBody(req, 64 * 1024);
           const action = String(obj.action || "");
           if (action === "save") {
-            const cookie = normalizeCookie(obj.cookie);
-            if (!cookie) return json(res, 400, { error: "Cookie 不能为空" });
+            const cookie = obj.fields ? buildCookieFromFields(obj.fields) : normalizeCookie(obj.cookie);
+            if (!cookie) return json(res, 400, { error: "请至少填写 uid、key、ip、expire_in" });
+            const missing = IKUUU_COOKIE_FIELDS.filter((f) => f.required)
+              .map((f) => f.name)
+              .filter((n) => !new RegExp(`(^|;\\s*)${n}=`, "i").test(cookie));
+            if (missing.length) {
+              return json(res, 400, { error: "还缺必填项：" + missing.join(" / "), missing });
+            }
             const probe = await probeIkuuuCookie(cookie);
             const cfg = readCheckin();
-            const next = { ...cfg, cookie, cookieProbe: { authed: probe.authed, hint: probe.hint || "", at: Date.now() } };
+            const next = { ...cfg, cookie, cookieProbe: { authed: probe.authed, hint: probe.hint || "", at: Date.now(), transient: Boolean(probe.transient) } };
+            if (probe.authed && probe.domain) next.lastDomain = probe.domain;
             writeCheckin(next);
             return json(res, 200, {
               ok: true,
               configured: true,
               cookieMasked: cookie.slice(0, 8) + "…",
+              cookieFields: parseCookieFields(cookie),
               authed: probe.authed,
+              transient: Boolean(probe.transient),
               hint: probe.hint || "",
               warning: probe.authed ? "" : "Cookie 已保存，但当前未通过登录校验：" + (probe.hint || ""),
             });
@@ -3772,7 +4448,8 @@ const server = http.createServer(async (req, res) => {
             const cfg = readCheckin();
             if (!cfg.cookie) return json(res, 400, { error: "尚未导入 Cookie" });
             const probe = await probeIkuuuCookie(cfg.cookie);
-            cfg.cookieProbe = { authed: probe.authed, hint: probe.hint || "", at: Date.now() };
+            cfg.cookieProbe = { authed: probe.authed, hint: probe.hint || "", at: Date.now(), transient: Boolean(probe.transient) };
+            if (probe.authed && probe.domain) cfg.lastDomain = probe.domain;
             writeCheckin(cfg);
             return json(res, 200, probe);
           }

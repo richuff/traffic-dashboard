@@ -265,13 +265,17 @@ const flatNodeColumns = (onDetail) => [
       </span>
     ),
   },
-  { title: "地区", width: "92px", render: (r) => { const rg = detectRegion(r.name); return `${rg.flag} ${rg.label}`; } },
-  { title: "类型", width: "110px", render: (r) => <span className="cell-tag">{r.type}</span> },
-  { title: "状态", width: "76px", render: (r) => <span className={"cell-tag " + (r.alive ? "is-ok" : "is-err")}>{r.alive ? "正常" : "失效"}</span> },
+  { title: "地区", width: "92px", sortValue: (r) => detectRegion(r.name).label, render: (r) => { const rg = detectRegion(r.name); return `${rg.flag} ${rg.label}`; } },
+  { title: "类型", width: "110px", sortValue: (r) => r.type || "", render: (r) => <span className="cell-tag">{r.type}</span> },
+  { title: "状态", width: "76px", sortValue: (r) => (r.alive ? 1 : 0), render: (r) => <span className={"cell-tag " + (r.alive ? "is-ok" : "is-err")}>{r.alive ? "正常" : "失效"}</span> },
   {
     title: "延迟",
     align: "right",
     width: "88px",
+    sortValue: (r) => {
+      const ms = lastDelay(r);
+      return ms == null ? null : ms; // 无延迟数据的节点无论升降序都排最后
+    },
     render: (r) => {
       const ms = lastDelay(r);
       return ms != null ? <span className={"cell-mono delay-val " + delayLevel(ms)}>{ms} ms</span> : <span className="dim">—</span>;
@@ -833,31 +837,104 @@ function SubscriptionDrawer({ initial, onClose, onSaved }) {
   );
 }
 
+const CHECKIN_FIELDS = [
+  { name: "email", label: "邮箱", placeholder: "name@example.com", required: false },
+  { name: "uid", label: "uid", placeholder: "用户 ID，例如 7265536", required: true },
+  { name: "key", label: "key", placeholder: "登录密钥", required: true, secret: true },
+  { name: "ip", label: "ip", placeholder: "登录 IP，例如 1.2.3.4", required: true },
+  { name: "expire_in", label: "expire_in", placeholder: "过期时间戳，例如 1797575514", required: true },
+  { name: "PHPSESSID", label: "PHPSESSID", placeholder: "会话 ID（可留空）", required: false, secret: true },
+  { name: "session_version", label: "session_version", placeholder: "通常为 0（可留空）", required: false },
+];
+
+const EMPTY_CHECKIN_FIELDS = CHECKIN_FIELDS.reduce((acc, f) => ({ ...acc, [f.name]: "" }), { __extra: "" });
+
+// 把整行 Cookie 拆成各字段，忽略不认识的键（保留在 __extra 里）
+function splitCookieString(raw) {
+  const out = {};
+  const extra = [];
+  for (const part of String(raw || "").split(";")) {
+    const s = part.trim();
+    const i = s.indexOf("=");
+    if (i <= 0) continue;
+    const name = s.slice(0, i).trim();
+    const value = s.slice(i + 1).trim();
+    const hit = CHECKIN_FIELDS.find((f) => f.name.toLowerCase() === name.toLowerCase());
+    if (hit) out[hit.name] = value;
+    else extra.push(name + "=" + value);
+  }
+  if (extra.length) out.__extra = extra.join("; ");
+  return out;
+}
+
+// 邮箱在 Cookie 里是 URL 编码的（%40 = @），输入框里显示可读形式，提交时再编码回去
+function decodeEmail(v) {
+  const s = String(v || "");
+  if (!s.includes("%")) return s;
+  try { return decodeURIComponent(s); } catch { return s.replace(/%40/gi, "@"); }
+}
+function encodeEmail(v) {
+  const s = String(v || "").trim();
+  if (!s) return "";
+  return s.includes("%") ? s : s.replace(/@/g, "%40");
+}
+
 function CheckinDrawer({ state, onClose, onChanged }) {
-  const [cookie, setCookie] = useState("");
+  const [fields, setFields] = useState(EMPTY_CHECKIN_FIELDS);
+  const [pasteAll, setPasteAll] = useState("");
+  const [showSecret, setShowSecret] = useState(false);
   const [saving, setSaving] = useState(false);
   const [running, setRunning] = useState(false);
   const [msg, setMsg] = useState("");
 
+  // 已保存过 Cookie 时回填各输入框（只回填一次，避免覆盖手动编辑）
+  const filledRef = useRef("");
+  useEffect(() => {
+    if (!state || !state.cookieFields) return;
+    const sig = JSON.stringify(state.cookieFields);
+    if (!sig || sig === "{}" || filledRef.current === sig) return;
+    filledRef.current = sig;
+    setFields({ ...EMPTY_CHECKIN_FIELDS, ...state.cookieFields, email: decodeEmail(state.cookieFields.email) });
+  }, [state]);
+
+  const missingRequired = CHECKIN_FIELDS.filter((f) => f.required && !String(fields[f.name] || "").trim());
+
   const saveCookie = async () => {
-    const c = cookie.trim();
-    if (!c) { toast.warning("请粘贴 Cookie"); return; }
+    if (missingRequired.length) {
+      toast.warning("还缺必填项：" + missingRequired.map((f) => f.label).join(" / "));
+      return;
+    }
     setSaving(true); setMsg("");
     try {
-      const r = await saveCheckinCookieApi(c);
+      const r = await saveCheckinCookieApi({ ...fields, email: encodeEmail(fields.email) });
       const d = r.data || {};
       if (d.authed) {
         toast.success("Cookie 已保存，登录校验通过");
         onChanged(); onClose();
+      } else if (d.transient) {
+        const hint = "Cookie 已保存，但网络暂时不通，没能完成校验。稍后点「重新校验登录」再试。";
+        setMsg(hint);
+        toast.warning(hint);
+        onChanged();
       } else {
-        const hint = d.hint || d.warning || "未通过登录校验，请确认复制的是完整 Cookie（需包含 PHPSESSID）";
+        const hint = d.hint || d.warning || "未通过登录校验，请检查 expire_in / uid / key / ip 是否与浏览器一致";
         setMsg(hint);
         toast.error("已保存，但未登录成功：" + hint);
         onChanged();
       }
     } catch (e) {
-      if (!isAbortError(e)) toast.error("保存失败：" + e.message);
+      if (!isAbortError(e)) { setMsg(e.message); toast.error("保存失败：" + e.message); }
     } finally { setSaving(false); }
+  };
+
+  const applyPaste = () => {
+    const raw = pasteAll.trim();
+    if (!raw) { toast.warning("请先粘贴整行 Cookie"); return; }
+    const parsed = splitCookieString(raw);
+    setFields((prev) => ({ ...prev, ...parsed }));
+    setPasteAll("");
+    const got = CHECKIN_FIELDS.filter((f) => parsed[f.name]).map((f) => f.label);
+    toast.success("已拆分填入：" + (got.join("、") || "未识别到字段"));
   };
 
   const clearCookie = async () => {
@@ -865,6 +942,8 @@ function CheckinDrawer({ state, onClose, onChanged }) {
     setSaving(true);
     try {
       await clearCheckinCookieApi();
+      setFields(EMPTY_CHECKIN_FIELDS);
+      filledRef.current = "";
       toast.success("已清除 Cookie");
       onChanged(); onClose();
     } catch (e) {
@@ -902,8 +981,8 @@ function CheckinDrawer({ state, onClose, onChanged }) {
     try {
       const r = await probeCheckinApi();
       const d = r.data || {};
-      const text = d.authed ? "登录校验通过（" + (d.domain || "已登录") + "）" : "未登录：" + (d.hint || "未知原因");
-      setMsg(text);
+      const text = d.authed ? "登录校验通过（" + (d.domain || "已登录") + "）" : (d.transient ? "网络暂时不通，未能校验" : "未登录：" + (d.hint || "未知原因"));
+      setMsg(d.authed ? "" : text);
       if (d.authed) toast.success(text); else toast.error(text);
       onChanged();
     } catch (e) {
@@ -918,16 +997,55 @@ function CheckinDrawer({ state, onClose, onChanged }) {
       <p className="cover-note">当前状态：{state && state.configured ? "已导入 Cookie（" + (state.cookieMasked || "") + "）" : "未导入 Cookie"} · 上次签到：{state && state.lastAt ? fmtDate(state.lastAt) : "暂无记录"}</p>
       {probeInfo && (
         <p className={"cover-note " + (probeInfo.authed ? "" : "is-err")}>
-          登录校验：{probeInfo.authed ? "通过" : "未通过"}（{fmtDate(probeInfo.at)}）{probeInfo.hint ? " · " + probeInfo.hint : ""}
+          登录校验：{probeInfo.authed ? "通过" : probeInfo.transient ? "暂时无法校验（网络问题）" : "未通过"}（{fmtDate(probeInfo.at)}）{probeInfo.hint ? " · " + probeInfo.hint : ""}
         </p>
       )}
       {last && <p className={"cover-note " + (last.ok ? "" : "is-err")}>最近结果：{last.msg || "—"}</p>}
-      <label className="rule-field">
-        <span>iKuuu 登录 Cookie（浏览器登录后从开发者工具复制整行）</span>
-        <textarea className="clash-search" rows="4" value={cookie} placeholder="uid=xxx; email=xxx; key=xxx; ip=xxx; PHPSESSID=xxx（必须有 PHPSESSID）" onChange={(e) => setCookie(e.target.value)} />
+
+      <div className="checkin-paste">
+        <input
+          className="clash-search"
+          value={pasteAll}
+          placeholder="想省事？把整行 Cookie 粘到这里，自动拆分到下面各栏"
+          autoComplete="off"
+          onChange={(e) => setPasteAll(e.target.value)}
+          onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); applyPaste(); } }}
+        />
+        <Button label="拆分填入" variant="ghost" size="sm" disabled={!pasteAll.trim()} onClick={applyPaste} />
+      </div>
+
+      <div className="checkin-grid">
+        {CHECKIN_FIELDS.map((f) => (
+          <label className={"rule-field" + (f.name === "email" || f.name === "uid" ? "" : "")} key={f.name}>
+            <span>
+              {f.label}
+              {f.required ? <b className="checkin-req">必填</b> : <b className="checkin-opt">可选</b>}
+            </span>
+            <input
+              className="clash-search"
+              type={f.secret && !showSecret ? "password" : "text"}
+              value={fields[f.name] || ""}
+              placeholder={f.placeholder}
+              autoComplete="off"
+              spellCheck={false}
+              onChange={(e) => setFields((prev) => ({ ...prev, [f.name]: e.target.value }))}
+            />
+          </label>
+        ))}
+      </div>
+
+      <label className="rule-check">
+        <input type="checkbox" checked={showSecret} onChange={(e) => setShowSecret(e.target.checked)} />
+        显示 key / PHPSESSID 明文
       </label>
-      <p className="cover-note">Cookie 仅保存在本机 checkin.json，不会上传；每次打开「流量余额」时自动签到一次（当天已签会跳过）。保存时会立即做一次登录校验，缺 PHPSESSID 会直接提示。</p>
-      {msg && <p className="cover-note">{msg}</p>}
+
+      <p className="cover-note">
+        {missingRequired.length
+          ? "还缺必填项：" + missingRequired.map((f) => f.label).join(" / ")
+          : "必填项已填齐，可以保存。"}
+      </p>
+      <p className="cover-note">Cookie 只存在本机 checkin.json，不会上传；每次打开「流量余额」会自动签到一次（当天已签会跳过）。</p>
+      {msg && <p className="cover-note is-err">{msg}</p>}
       <div className="rule-form__actions">
         <Button label={saving ? "处理中…" : "保存并校验"} disabled={saving} onClick={saveCookie} />
         <Button label="重新校验登录" variant="ghost" disabled={saving || !(state && state.configured)} onClick={doProbe} />
@@ -1414,10 +1532,11 @@ export default function ClashPage({ active, store }) {
                     <DataTable
                       compact
                       columns={[
-                        { title: "#", align: "right", width: "48px", render: (_r, i) => <span className="cell-mono dim">{i + 1}</span> },
+                        { title: "#", align: "right", width: "48px", sortable: false, render: (_r, i) => <span className="cell-mono dim">{i + 1}</span> },
                         {
                           title: "类型",
                           width: "136px",
+                          sortValue: (r) => r.type || "",
                           render: (r) => <span className={"sig-tag " + (/^match$/i.test(r.type || "") ? "is-muted" : "is-rule")}>{r.type}</span>,
                         },
                         { title: "匹配内容", titleOf: (r) => r.payload || "", render: (r) => <span className="cell-mono">{r.payload || "—"}</span> },
@@ -1438,12 +1557,13 @@ export default function ClashPage({ active, store }) {
                             );
                           },
                         },
-                        { title: "命中", align: "right", width: "76px", render: (r) => <span className={"cell-mono " + (r.hit ? "is-ok" : "dim")}>{Number(r.hit || 0).toLocaleString("en-US")}</span> },
-                        { title: "未命中", align: "right", width: "76px", render: (r) => <span className="cell-mono dim">{Number(r.miss || 0).toLocaleString("en-US")}</span> },
+                        { title: "命中", align: "right", width: "76px", sortValue: (r) => r.hit || 0, render: (r) => <span className={"cell-mono " + (r.hit ? "is-ok" : "dim")}>{Number(r.hit || 0).toLocaleString("en-US")}</span> },
+                        { title: "未命中", align: "right", width: "76px", sortValue: (r) => r.miss || 0, render: (r) => <span className="cell-mono dim">{Number(r.miss || 0).toLocaleString("en-US")}</span> },
                         {
                           title: "操作",
                           align: "right",
                           width: "76px",
+                          sortable: false,
                           render: (r) => {
                             if (/^match$/i.test(r.type || "")) return <span className="dim" title="MATCH 是兜底规则，不支持删除">—</span>;
                             const ruleStr = `${r.type},${r.payload},${r.proxy}`;
@@ -1519,10 +1639,10 @@ export default function ClashPage({ active, store }) {
                       compact
                       columns={[
                         { title: "范围", render: (r) => r.label },
-                        { title: "上行", align: "right", render: (r) => <span className="num-up">{fmtBytes(r.up)}</span> },
-                        { title: "下行", align: "right", render: (r) => <span className="num-down">{fmtBytes(r.down)}</span> },
-                        { title: "合计", align: "right", render: (r) => <b>{fmtBytes(r.total)}</b> },
-                        { title: "命中", align: "right", render: (r) => Number(r.hits || 0).toLocaleString("en-US") },
+                        { title: "上行", align: "right", sortValue: (r) => r.up || 0, render: (r) => <span className="num-up">{fmtBytes(r.up)}</span> },
+                        { title: "下行", align: "right", sortValue: (r) => r.down || 0, render: (r) => <span className="num-down">{fmtBytes(r.down)}</span> },
+                        { title: "合计", align: "right", sortValue: (r) => r.total || 0, render: (r) => <b>{fmtBytes(r.total)}</b> },
+                        { title: "命中", align: "right", sortValue: (r) => r.hits || 0, render: (r) => Number(r.hits || 0).toLocaleString("en-US") },
                       ]}
                       rows={(() => {
                         const l = quota.local || {};

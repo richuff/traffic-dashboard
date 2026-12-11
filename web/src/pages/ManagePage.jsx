@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { Badge, Button, Empty, Icon, PanelSkeleton, Select } from "../components/ui.jsx";
+import { Badge, Button, Empty, Icon, PanelSkeleton, Seg, Select } from "../components/ui.jsx";
 import {
   dbBackupApi, dbRestoreApi, dbVacuumApi, fetchDbBackupsApi,
   fetchReportsApi, pushReportApi, saveReportsApi,
@@ -58,6 +58,8 @@ export default function ManagePage({ active }) {
   const [cfgLoading, setCfgLoading] = useState(true);
   const [reportBusy, setReportBusy] = useState(false);
   const [reportPreview, setReportPreview] = useState("");
+  const [reportHtml, setReportHtml] = useState("");
+  const [previewMode, setPreviewMode] = useState("html");
   const [backups, setBackups] = useState([]);
   const [dbBusy, setDbBusy] = useState("");
 
@@ -107,6 +109,8 @@ export default function ManagePage({ active }) {
       const r = await pushReportApi();
       const d = r.data || {};
       setReportPreview(d.text || "");
+      setReportHtml(d.html || "");
+      setPreviewMode(d.html ? "html" : "text");
       const failed = (d.results || []).filter((x) => !x.ok);
       if (failed.length) toast.error(`推送完成，${failed.length} 个目标失败：${failed[0].error || ""}`);
       else toast.success("报告已推送到所有目标");
@@ -379,19 +383,41 @@ export default function ManagePage({ active }) {
                 />
               </div>
 
-              {reportPreview ? (
+              {(reportPreview || reportHtml) ? (
                 <div className="manage-preview">
                   <div className="manage-subhead">
                     <span>最近一次推送内容</span>
-                    <button
-                      type="button"
-                      className="rui-btn rui-btn--ghost rui-btn--sm"
-                      onClick={() => setReportPreview("")}
-                    >
-                      收起
-                    </button>
+                    <div className="manage-preview__tools">
+                      {reportHtml ? (
+                        <Seg
+                          ariaLabel="预览格式"
+                          value={previewMode}
+                          onChange={setPreviewMode}
+                          options={[
+                            { value: "html", label: "邮件视图" },
+                            { value: "text", label: "纯文本" },
+                          ]}
+                        />
+                      ) : null}
+                      <button
+                        type="button"
+                        className="rui-btn rui-btn--ghost rui-btn--sm"
+                        onClick={() => { setReportPreview(""); setReportHtml(""); }}
+                      >
+                        收起
+                      </button>
+                    </div>
                   </div>
-                  <pre className="capture-pre manage-preview__pre">{reportPreview}</pre>
+                  {previewMode === "html" && reportHtml ? (
+                    <iframe
+                      title="邮件 HTML 预览"
+                      className="manage-preview__frame"
+                      sandbox=""
+                      srcDoc={reportHtml}
+                    />
+                  ) : (
+                    <pre className="capture-pre manage-preview__pre">{reportPreview}</pre>
+                  )}
                 </div>
               ) : null}
             </div>

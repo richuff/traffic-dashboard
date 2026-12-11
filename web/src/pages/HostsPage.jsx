@@ -1,4 +1,4 @@
-import React, { useMemo } from "react";
+import React, { useMemo, useState } from "react";
 import { Button, DataTable, Empty, Progress } from "../components/ui.jsx";
 import { fmtBytes, sortRows } from "../format.js";
 import { exportHosts } from "../exporters.js";
@@ -15,6 +15,8 @@ export default function HostsPage({ active, data, store }) {
   const max = Math.max(...rows.map((r) => (r.up || 0) + (r.down || 0)), 1);
   const totalAll = rows.reduce((s, r) => s + (r.up || 0) + (r.down || 0), 0) || 1;
   const filtered = Boolean(store.q || store.exit || store.rule);
+  // 表头排序：与顶部分段排序互斥，点表头后以表头为准
+  const [headSort, setHeadSort] = useState({ key: -1, dir: "" });
 
   const goRecords = (host) => {
     store.setFilters({ q: host });
@@ -36,7 +38,7 @@ export default function HostsPage({ active, data, store }) {
                 type="button"
                 className={"seg-btn" + (store.sortHosts === o.value ? " is-active" : "")}
                 data-s={o.value}
-                onClick={() => store.setSortHosts(o.value)}
+                onClick={() => { store.setSortHosts(o.value); setHeadSort({ key: -1, dir: "" }); }}
               >
                 {o.label}
               </button>
@@ -70,13 +72,15 @@ export default function HostsPage({ active, data, store }) {
                     );
                   },
                 },
-                { title: "下行", align: "right", render: (r) => <span className="num-down">{fmtBytes(r.down)}</span> },
-                { title: "上行", align: "right", render: (r) => <span className="num-up">{fmtBytes(r.up)}</span> },
-                { title: "进程数", align: "right", render: (r) => r.procs || 0 },
-                { title: "连接", align: "right", render: (r) => Number(r.hits || 0).toLocaleString("en-US") },
-                { title: "占比", render: (r) => <Progress percent={Math.min(100, ((r.up || 0) + (r.down || 0)) / max * 100)} className="bar-mini" /> },
+                { title: "下行", align: "right", sortValue: (r) => r.down || 0, render: (r) => <span className="num-down">{fmtBytes(r.down)}</span> },
+                { title: "上行", align: "right", sortValue: (r) => r.up || 0, render: (r) => <span className="num-up">{fmtBytes(r.up)}</span> },
+                { title: "进程数", align: "right", sortValue: (r) => r.procs || 0, render: (r) => r.procs || 0 },
+                { title: "连接", align: "right", sortValue: (r) => r.hits || 0, render: (r) => Number(r.hits || 0).toLocaleString("en-US") },
+                { title: "占比", sortValue: (r) => (r.up || 0) + (r.down || 0), render: (r) => <Progress percent={Math.min(100, ((r.up || 0) + (r.down || 0)) / max * 100)} className="bar-mini" /> },
               ]}
               rows={rows.map((r, i) => ({ ...r, __key: i }))}
+              sortState={headSort}
+              onSortChange={setHeadSort}
               rowClick={(r) => ({ title: `点击按 ${r.host} 筛选`, onClick: () => goRecords(r.host) })}
             />
           )}

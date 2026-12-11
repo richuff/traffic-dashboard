@@ -32,6 +32,7 @@ export default function RoutesPage({ active, data, store }) {
               columns={[
                 {
                   title: "规则",
+                  sortValue: (r) => r.rule || "Match",
                   render: (r) => {
                     const name = r.rule || "Match";
                     const isMatch = /^match$/i.test(name);
@@ -68,9 +69,9 @@ export default function RoutesPage({ active, data, store }) {
                     );
                   },
                 },
-                { title: "下行", align: "right", render: (r) => <span className="num-down">{fmtBytes(r.down)}</span> },
-                { title: "上行", align: "right", render: (r) => <span className="num-up">{fmtBytes(r.up)}</span> },
-                { title: "连接", align: "right", render: (r) => Number(r.hits || 0).toLocaleString("en-US") },
+                { title: "下行", align: "right", sortValue: (r) => r.down || 0, render: (r) => <span className="num-down">{fmtBytes(r.down)}</span> },
+                { title: "上行", align: "right", sortValue: (r) => r.up || 0, render: (r) => <span className="num-up">{fmtBytes(r.up)}</span> },
+                { title: "连接", align: "right", sortValue: (r) => r.hits || 0, render: (r) => Number(r.hits || 0).toLocaleString("en-US") },
               ]}
               rows={rows.map((r, i) => ({ ...r, __key: i }))}
             />

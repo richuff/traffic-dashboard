@@ -133,8 +133,10 @@ export function fetchCheckinApi(auto = false) {
   return requestJson("checkin", "/api/checkin" + (auto ? "?auto=1" : ""), { priority: true });
 }
 
-export function saveCheckinCookieApi(cookie) {
-  return requestJson("checkin", "/api/checkin", { priority: true, method: "POST", body: { action: "save", cookie } });
+export function saveCheckinCookieApi(fields) {
+  // 传对象时按多输入框字段提交，传字符串时兼容整行 Cookie
+  const body = typeof fields === "string" ? { action: "save", cookie: fields } : { action: "save", fields };
+  return requestJson("checkin", "/api/checkin", { priority: true, method: "POST", body });
 }
 
 export function clearCheckinCookieApi() {

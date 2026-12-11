@@ -128,13 +128,17 @@ npm run build     # 输出到 ../public，替换线上静态文件
 
 ## iKuuu 每日签到
 
-订阅链接本身只有流量信息，无法据此签到。在「Clash → 流量余额」页点「设置签到」，把浏览器登录 iKuuu 后的 Cookie 粘贴进去（本机保存到 `checkin.json`，不会上传）。之后每次打开「流量余额」页会自动签到一次：当天已成功则跳过，失败会在页面上提示原因。也可以在设置抽屉里点「立即签到」手动触发。
+订阅链接本身只有流量信息，无法据此签到。在「Clash → 流量余额」页点「设置签到」，填写 iKuuu 登录 Cookie 的各个字段（本机保存到 `checkin.json`，不会上传）。之后每次打开「流量余额」页会自动签到一次：当天已成功则跳过，失败会在页面上提示原因。也可以在设置抽屉里点「立即签到」手动触发。
 
-- Cookie 获取：浏览器登录你实际使用的 iKuuu 域名 → F12 → Application → Cookies → 复制全部（需包含 `uid` / `email` / `key`）
-- 判断以真实签到接口的响应为准：单个域名跳登录页不会立刻判「过期」，会依次尝试订阅域名与候选域名；「已签到」按成功处理
-- 若你已在网站手动签到，可在签到设置抽屉点「我已在网站签到」，当天自动签到会跳过，不会乱报过期
-- 所有候选域名都无法完成签到时，会列出各域名原因；这时再按提示检查 Cookie 或手动签到
-- 接口：`GET /api/checkin`（状态）、`GET /api/checkin?auto=1`（打开页时触发）、`POST /api/checkin`（`action=save|clear|run|mark-done`）
+- 填写方式：抽屉里按字段拆成 7 个输入框 —— `email` / `uid` / `key` / `ip` / `expire_in` / `PHPSESSID` / `session_version`，带「必填」「可选」标记，底部实时提示还缺哪些
+- 懒人模式：上方「把整行 Cookie 粘到这里」支持粘贴 F12 里复制的整行 Cookie，点「拆分填入」自动分配到各栏（不认识的键保留在 `__extra` 里一起提交）；也支持回车直接拆分
+- `key` 与 `PHPSESSID` 默认以密码形式显示，勾选「显示 key / PHPSESSID 明文」可查看
+- `email` 在 Cookie 里是 URL 编码的（`%40` 即 `@`），输入框里显示可读形式，保存时自动编码回去
+- **必填是 `uid` / `key` / `ip` / `expire_in`**，其中 `expire_in` 最关键（缺它会一直跳登录页）；`email` / `PHPSESSID` / `session_version` 可留空
+- 保存时立即做一次登录校验，并显示「登录校验：通过 / 未通过 / 暂时无法校验 + 原因」，缺字段会直接点名
+- 判断以真实签到接口的响应为准：单个域名跳登录页不会立刻判「过期」，会优先复用上次成功的域名，网络抖动会自动重试并归为「暂时无法校验」而不是「未登录」；「已签到」按成功处理（例如 `{"ret":0,"msg":"您似乎已经签到过了..."}`）
+- 若你已在网站手动签到，也可在签到设置抽屉点「我已在网站签到」，当天自动签到会跳过
+- 接口：`GET /api/checkin`（状态，含 `cookieFields` / `cookieFieldMeta`）、`GET /api/checkin?auto=1`（打开页时触发）、`POST /api/checkin`（`action=save`（`fields` 或多字段或 `cookie` 整串均可）`|probe|clear|run|mark-done`）
 
 ## 定时报告与数据库维护
 

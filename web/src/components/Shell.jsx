@@ -110,7 +110,7 @@ export function SideNav({ data, offline, tab, navigate }) {
             ))}
           </nav>
           <div className="sidenav-foot">
-            <div className="sidenav-hint"><kbd>1</kbd>–<kbd>7</kbd> 切页 · <kbd>/</kbd> 搜索</div>
+            <div className="sidenav-hint"><kbd>1</kbd>–<kbd>9</kbd> 切页 · <kbd>/</kbd> 搜索</div>
           </div>
         </aside>
 

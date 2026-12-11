@@ -332,14 +332,15 @@ export default function ChainPage({ active, data, store, onInspect }) {
                       return <span className={"cell-mono " + (direct ? "dim" : "is-accent")}>{sp.main}</span>;
                     },
                   },
-                  { title: "下行", align: "right", width: "78px", render: (r) => <span className="num-down">{fmtBytes(r.down)}</span> },
-                  { title: "上行", align: "right", width: "78px", render: (r) => <span className="num-up">{fmtBytes(r.up)}</span> },
-                  { title: "连接", align: "right", width: "54px", render: (r) => r.count },
-                  { title: "持续", align: "right", width: "62px", render: (r) => <span className="cell-mono dim">{fmtDur(r.dur)}</span> },
+                  { title: "下行", align: "right", width: "78px", sortValue: (r) => r.down || 0, render: (r) => <span className="num-down">{fmtBytes(r.down)}</span> },
+                  { title: "上行", align: "right", width: "78px", sortValue: (r) => r.up || 0, render: (r) => <span className="num-up">{fmtBytes(r.up)}</span> },
+                  { title: "连接", align: "right", width: "54px", sortValue: (r) => r.count || 0, render: (r) => r.count },
+                  { title: "持续", align: "right", width: "62px", sortValue: (r) => r.dur || 0, render: (r) => <span className="cell-mono dim">{fmtDur(r.dur)}</span> },
                   {
                     title: "操作",
                     align: "right",
                     width: "72px",
+                    sortable: false,
                     titleOf: () => "断开这条链路下的所有连接",
                     render: (r) => {
                       const key = r.ids.join(",");

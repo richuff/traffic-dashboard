@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { LUCIDE_ICONS, resolveIconName } from "../vendor/richuff-ui/icons/lucideRegistry.js";
 import { createSelect } from "../vendor/richuff-ui/vanilla/index.js";
 
@@ -118,10 +118,73 @@ export function ErrorBox({ message, onRetry }) {
   );
 }
 
-/** 全站唯一表格：保留 richuff-ui .rui-table 样式，纯 React 渲染。 */
-export function DataTable({ columns, rows, compact = false, limitNote = "", rowClick, empty = null, selectable = false, selected, onSelect }) {
+/** 取某列表格的排序值：优先 col.sortValue，其次 titleOf，都没有则不参与排序。 */
+function cellSortValue(col, row, idx) {
+  if (typeof col.sortValue === "function") return col.sortValue(row, idx);
+  if (typeof col.titleOf === "function") return col.titleOf(row, idx);
+  if (Array.isArray(col.sortBy)) {
+    return col.sortBy.map((k) => row?.[k]).find((v) => v != null && v !== "");
+  }
+  if (typeof col.sortBy === "string") return row?.[col.sortBy];
+  return undefined;
+}
+
+/** 值比较：数字按大小，其他按中文本地化，空值恒排最后。 */
+function compareValues(a, b) {
+  const aEmpty = a == null || a === "" || Number.isNaN(a);
+  const bEmpty = b == null || b === "" || Number.isNaN(b);
+  if (aEmpty && bEmpty) return 0;
+  if (aEmpty) return 1;
+  if (bEmpty) return -1;
+  const na = typeof a === "number" ? a : Number(a);
+  const nb = typeof b === "number" ? b : Number(b);
+  if (!Number.isNaN(na) && !Number.isNaN(nb) && String(a).trim() !== "" && String(b).trim() !== "") {
+    return na - nb;
+  }
+  return String(a).localeCompare(String(b), "zh-Hans-CN", { numeric: true, sensitivity: "base" });
+}
+
+/** 全站唯一表格：保留 richuff-ui .rui-table 样式，纯 React 渲染。
+ *  表头可点击排序：一次升序、再点降序、第三次恢复默认顺序。
+ *  某列是否可排序：列定义里给了 sortValue / sortBy / titleOf 任一即可，或显式 sortable:true。 */
+export function DataTable({
+  columns, rows, compact = false, limitNote = "", rowClick, empty = null,
+  selectable = false, selected, onSelect, sortState, onSortChange, defaultSort = null,
+}) {
+  const [innerSort, setInnerSort] = useState(() => (defaultSort ? { key: defaultSort.key, dir: defaultSort.dir || "asc" } : { key: -1, dir: "" }));
+  const sort = sortState !== undefined ? (sortState || { key: -1, dir: "" }) : innerSort;
+  const setSort = (next) => { if (onSortChange) onSortChange(next); if (sortState === undefined) setInnerSort(next); };
+
+  const sortableOf = (col) => (col.sortable === false
+    ? false
+    : col.sortable === true || typeof col.sortValue === "function" || typeof col.sortBy === "string" || Array.isArray(col.sortBy) || typeof col.titleOf === "function");
+
+  const sortedRows = useMemo(() => {
+    if (!rows || !rows.length) return rows || [];
+    const col = sort && sort.key >= 0 ? columns[sort.key] : null;
+    if (!col || !sort.dir || !sortableOf(col)) return rows;
+    const sign = sort.dir === "desc" ? -1 : 1;
+    return rows
+      .map((row, idx) => ({ row, idx, v: cellSortValue(col, row, idx) }))
+      .sort((x, y) => {
+        const c = compareValues(x.v, y.v);
+        return c === 0 ? x.idx - y.idx : c * sign;
+      })
+      .map((x) => x.row);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [rows, columns, sort.key, sort.dir]);
+
   if (!rows || !rows.length) return empty;
   const hasSel = Boolean(selectable && onSelect);
+
+  const cycleSort = (i) => {
+    const col = columns[i];
+    if (!sortableOf(col)) return;
+    if (!sort || sort.key !== i) { setSort({ key: i, dir: "asc" }); return; }
+    if (sort.dir === "asc") { setSort({ key: i, dir: "desc" }); return; }
+    setSort({ key: -1, dir: "" });
+  };
+
   return (
     <>
       <div className="table-scroll">
@@ -133,19 +196,47 @@ export function DataTable({ columns, rows, compact = false, limitNote = "", rowC
                 for (const r of rows) { if (e.target.checked) next.add(r.id); else next.delete(r.id); }
                 onSelect(next);
               }} /></th> : null}
-              {columns.map((col, i) => (
-                <th
-                  key={i}
-                  className={col.align === "right" ? "is-num" : undefined}
-                  style={col.width ? { width: col.width } : undefined}
-                >
-                  {col.title}
-                </th>
-              ))}
+              {columns.map((col, i) => {
+                const can = sortableOf(col);
+                const active = Boolean(sort && sort.key === i && sort.dir);
+                const dir = active ? sort.dir : "";
+                return (
+                  <th
+                    key={i}
+                    className={[
+                      col.align === "right" ? "is-num" : "",
+                      col.align === "center" ? "is-center" : "",
+                      can ? "is-sortable" : "",
+                      active ? "is-sorted" : "",
+                    ].filter(Boolean).join(" ") || undefined}
+                    style={col.width ? { width: col.width } : undefined}
+                    aria-sort={active ? (dir === "asc" ? "ascending" : "descending") : undefined}
+                  >
+                    {can ? (
+                      <button
+                        type="button"
+                        className="th-btn"
+                        onClick={() => cycleSort(i)}
+                        title={dir === "" ? "点击按此列升序" : dir === "asc" ? "点击改为降序" : "点击恢复默认顺序"}
+                      >
+                        <span className="th-label">{col.title}</span>
+                        <i className={"th-sort" + (dir ? " is-" + dir : "")} aria-hidden="true">
+                          <svg viewBox="0 0 10 14" width="7" height="10" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+                            <path className="th-sort__up" d="M2 5.5 5 2.5l3 3" />
+                            <path className="th-sort__down" d="M2 8.5 5 11.5l3-3" />
+                          </svg>
+                        </i>
+                      </button>
+                    ) : (
+                      <span className="th-label">{col.title}</span>
+                    )}
+                  </th>
+                );
+              })}
             </tr>
           </thead>
           <tbody>
-            {rows.map((row, idx) => {
+            {sortedRows.map((row, idx) => {
               const click = rowClick ? rowClick(row, idx) : null;
               const onKey = click ? (e) => {
                 if (e.key === "Enter" || e.key === " ") { e.preventDefault(); click.onClick(e); }
@@ -167,7 +258,7 @@ export function DataTable({ columns, rows, compact = false, limitNote = "", rowC
                   {columns.map((col, ci) => (
                     <td
                       key={ci}
-                      className={col.align === "right" ? "is-num" : undefined}
+                      className={[col.align === "right" ? "is-num" : "", col.align === "center" ? "is-center" : ""].filter(Boolean).join(" ") || undefined}
                       title={col.titleOf ? String(col.titleOf(row, idx) || "") || undefined : undefined}
                     >
                       {col.render(row, idx)}
@@ -258,7 +349,7 @@ export function Timeline({ items }) {
   );
 }
 
-export function Modal({ open, title, onClose, children, width = "520px" }) {
+export function Modal({ open, title, onClose, children, width = "520px", className = "" }) {
   useEffect(() => {
     if (!open) return;
     const onKey = (e) => { if (e.key === "Escape") onClose?.(); };
@@ -268,7 +359,7 @@ export function Modal({ open, title, onClose, children, width = "520px" }) {
   if (!open) return null;
   return (
     <div className="rui-modal-backdrop" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose?.(); }}>
-      <div className="rui-modal" role="dialog" aria-modal="true" style={{ maxWidth: width }}>
+      <div className={"rui-modal" + (className ? " " + className : "")} role="dialog" aria-modal="true" style={{ maxWidth: width }}>
         <div className="rui-modal__header">
           <h3 className="rui-modal__title">{title}</h3>
           <button type="button" className="rui-btn rui-btn--ghost rui-btn--sm" style={{ padding: "5px" }} onClick={onClose}><Icon name="x" size={15} /></button>
