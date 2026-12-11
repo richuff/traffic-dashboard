@@ -8,6 +8,8 @@
 const fs = require("fs");
 const path = require("path");
 const http = require("http");
+const net = require("net");
+const tls = require("tls");
 const os = require("os");
 const crypto = require("crypto");
 const { spawn, execFile, execFileSync } = require("child_process");
@@ -25,10 +27,11 @@ const DB_FILE = path.join(ROOT, "traffic.db");
 const APPDATA = process.env.APPDATA || path.join(process.env.USERPROFILE || "", "AppData", "Roaming");
 const CLASH_DIR = path.join(APPDATA, "io.github.clash-verge-rev.clash-verge-rev");
 const SUB_FILE = path.join(ROOT, "subscription.json"); // { url, name } — 用户手动填的订阅地址
+const CHECKIN_FILE = path.join(ROOT, "checkin.json"); // iKuuu 每日签到配置与状态（含 Cookie，仅存本机）
 
 /* ══════════════════════════ 数据库 ══════════════════════════ */
 
-const db = new DatabaseSync(DB_FILE);
+const db = new DatabaseSync(process.env.TL_DB_FILE ? path.resolve(process.env.TL_DB_FILE) : DB_FILE);
 db.exec(`
   PRAGMA journal_mode = WAL;
   PRAGMA synchronous = NORMAL;
@@ -154,6 +157,10 @@ db.exec(`
     ["proc_path", "TEXT"],
     ["req_body_full", "INTEGER NOT NULL DEFAULT 0"],
     ["resp_body_full", "INTEGER NOT NULL DEFAULT 0"],
+    ["starred", "INTEGER NOT NULL DEFAULT 0"],
+    ["ws_kind", "TEXT"],
+    ["ws_direction", "TEXT"],
+    ["ws_opcode", "INTEGER NOT NULL DEFAULT 0"],
   ]) {
     if (!cols.includes(col)) db.exec(`ALTER TABLE capture_flow ADD COLUMN ${col} ${ddl}`);
   }
@@ -936,7 +943,7 @@ function buildSnapshot(day, opts = {}) {
       upRate: rate.up,
       downRate: rate.down,
       budget: readBudget(),
-      budgetStatus: buildBudgetStatus(today),
+      budgetStatus: buildBudgetDetail(today),
     },
     filtered,
     active: state.conns
@@ -1103,6 +1110,7 @@ const CERT_MARK_FILE = path.join(CAPTURE_DIR, "cert-installed.json");
 const capture = {
   child: null,
   running: false,
+  paused: false,
   startedAt: 0,
   python: "",
   mitmdump: "",
@@ -1543,12 +1551,13 @@ const stInsertFlow = db.prepare(`
     (id, ts, method, scheme, host, port, path, url, status, content_type,
      req_size, resp_size, duration, client, req_headers, resp_headers,
      req_body, resp_body, body_encoding, body_truncated,
-     proc, proc_path, req_body_full, resp_body_full)
-  VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+     proc, proc_path, req_body_full, resp_body_full,
+     ws_kind, ws_direction, ws_opcode)
+  VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 `);
 
 function ingestFlow(f) {
-  if (!f || !f.id) return false;
+  if (!f || !f.id || capture.paused) return false;
   const body = typeof f.respBody === "object" && f.respBody ? f.respBody : {};
   const reqBody = typeof f.reqBody === "object" && f.reqBody ? f.reqBody : {};
   stInsertFlow.run(
@@ -1575,9 +1584,310 @@ function ingestFlow(f) {
     String(f.proc || "").slice(0, 200),
     String(f.procPath || "").slice(0, 500),
     f.reqBodyFull ? 1 : 0,
-    f.respBodyFull ? 1 : 0
+    f.respBodyFull ? 1 : 0,
+    String(f.wsKind || "").slice(0, 16),
+    String(f.wsDirection || "").slice(0, 16),
+    Number(f.wsOpcode) || 0
   );
   return true;
+}
+
+function replayCaptureFlow(id, patch) {
+  const row = db.prepare("SELECT * FROM capture_flow WHERE id = ?").get(id);
+  if (!row) throw new Error("未找到该请求");
+  const method = String(patch.method || row.method || "GET").toUpperCase();
+  let url;
+  try {
+    url = new URL(String(patch.url || row.url || ""));
+  } catch {
+    throw new Error("URL 不合法");
+  }
+  const headers = {};
+  const original = parseHeaderPairs(row.req_headers);
+  for (const h of original) headers[h.name] = h.value;
+  for (const [k, v] of Object.entries(patch.headers || {})) {
+    if (v === null || v === "") delete headers[k];
+    else headers[k] = String(v);
+  }
+  delete headers.host;
+  delete headers["content-length"];
+  delete headers["accept-encoding"];
+  const rawBody = patch.body != null ? String(patch.body) : (row.body_encoding === "text" ? (row.req_body || "") : "");
+  const opts = { method, headers, redirect: "manual", signal: AbortSignal.timeout(15000) };
+  if (!["GET", "HEAD"].includes(method) && rawBody) opts.body = rawBody;
+  const httpModule = url.protocol === "http:" ? require("http") : require("https");
+  const port = url.port || (url.protocol === "https:" ? 443 : 80);
+  return new Promise((resolve, reject) => {
+    const req = httpModule.request({
+      hostname: url.hostname, port, path: url.pathname + url.search, method, headers,
+      rejectUnauthorized: false, timeout: 15000,
+    }, (res) => {
+      const chunks = [];
+      res.on("data", (c) => chunks.push(c));
+      res.on("end", () => {
+        const buf = Buffer.concat(chunks);
+        resolve({
+          status: res.statusCode,
+          statusText: res.statusMessage || "",
+          headers: res.headers,
+          bodyPreview: buf.slice(0, 8192).toString("utf8"),
+          size: buf.length,
+        });
+      });
+    });
+    req.on("timeout", () => req.destroy(new Error("重放请求超时")));
+    req.on("error", reject);
+    if (opts.body) req.write(opts.body);
+    req.end();
+  });
+}
+
+function captureRulesFromHosts(hosts, action) {
+  const rules = [];
+  const seen = new Set();
+  for (const raw of hosts) {
+    const host = String(raw || "").trim().toLowerCase().replace(/^\*\.?/, "");
+    if (!host || !/^[a-z0-9.-]+(:\d+)?$/.test(host) || seen.has(host)) continue;
+    seen.add(host);
+    if (action === "reject") rules.push(`DOMAIN,${host},REJECT`);
+    else if (action === "direct") rules.push(`DOMAIN,${host},DIRECT`);
+    else rules.push(`DOMAIN,${host},PROXY`);
+  }
+  if (!rules.length) throw new Error("没有可用的域名");
+  return rules;
+}
+
+/** 从 capture_flow 里派生 (进程, 域名) 口径的预算使用量 */
+function buildBudgetDetail(today) {
+  const b = readBudget();
+  today = today || dayStr(Date.now());
+  const u = budgetUsage(today);
+  const items = [];
+  if (Array.isArray(b.limits)) {
+    for (const entry of b.limits) {
+      const type = entry.type === "host" ? "host" : "proc";
+      const key = String(entry.key || "").trim();
+      const limit = Number(entry.limit) || 0;
+      if (!key || !limit) continue;
+      const col = type === "host" ? "host" : "COALESCE(proc, '')";
+      const usedRow = db.prepare(
+        `SELECT COALESCE(SUM(up),0) AS up, COALESCE(SUM(down),0) AS down
+         FROM traffic_daily WHERE day = ? AND ${col} = ? AND ${PROXIED_SQL}`
+      ).get(today, key);
+      const used = (Number(usedRow.up) || 0) + (Number(usedRow.down) || 0);
+      const pct = used / limit;
+      items.push({
+        type, key, limit, used, pct,
+        level: pct >= 1 ? "over" : pct * 100 >= b.warn ? "warn" : "ok",
+        remain: Math.max(0, limit - used), over: Math.max(0, used - limit),
+      });
+    }
+  }
+  return { ...buildBudgetStatus(today), items };
+}
+
+function reportMarkdown(kind, stats, budget) {
+  const today = stats.today;
+  const total = fmtBytes(stats.totals.total);
+  const lines = [
+    `# 流量转发台${kind === "weekly" ? "周报" : "日报"}（${today}）`,
+    "",
+    `- 区间流量：**${total}**`,
+    `- 上行：${fmtBytes(stats.totals.up)} / 下行：${fmtBytes(stats.totals.down)}`,
+    `- 有记录天数：${stats.totals.days}`,
+  ];
+  const top = (stats.hosts || []).slice(0, 5);
+  if (top.length) {
+    lines.push("", "## 流量 Top 5 域名");
+    for (const h of top) lines.push(`- ${h.host}：${fmtBytes((h.up || 0) + (h.down || 0))}`);
+  }
+  if (budget && budget.day && budget.day.limit) {
+    lines.push("", `## 日预算`, `- 已用 ${fmtBytes(budget.day.used)} / ${fmtBytes(budget.day.limit)}（${(budget.day.pct * 100).toFixed(1)}%）`);
+  }
+  return lines.join("\n");
+}
+
+/** 零依赖 SMTP 客户端：支持 SMTPS(465) / STARTTLS(587) / 明文(25) + AUTH LOGIN/PLAIN */
+function sendSmtpMail({ host, port, security = "ssl", user = "", pass = "", from = "", to = "", subject = "流量报告", text = "" }) {
+  return new Promise((resolve, reject) => {
+    const cleanHost = String(host || "").trim();
+    if (!cleanHost) return reject(new Error("请填写 SMTP 服务器地址"));
+    const sec = ["ssl", "starttls", "none"].includes(security) ? security : "ssl";
+    const defaultPort = sec === "ssl" ? 465 : sec === "starttls" ? 587 : 25;
+    const numPort = Number(port) > 0 && Number(port) <= 65535 ? Number(port) : defaultPort;
+    const cleanAddr = (s) => String(s || "").replace(/[\r\n<>]/g, "").trim();
+    const toList = String(to || "").split(/[;,，\s]+/).map(cleanAddr).filter((s) => s.includes("@"));
+    if (!toList.length) return reject(new Error("请填写有效的收件人邮箱"));
+    const fromAddr = cleanAddr(from || user);
+    if (!fromAddr || !fromAddr.includes("@")) return reject(new Error("请填写发件人邮箱或 SMTP 账号"));
+
+    let sock = null;
+    let settled = false;
+    let buf = "";
+    let pending = null;
+    const done = (err, val) => {
+      if (settled) return;
+      settled = true;
+      try { sock?.destroy(); } catch {}
+      if (err) reject(err); else resolve(val);
+    };
+
+    const onData = (chunk) => {
+      buf += chunk.toString("utf8");
+      while (pending) {
+        const idx = buf.indexOf("\n");
+        if (idx === -1) break;
+        const line = buf.slice(0, idx).replace(/\r$/, "");
+        buf = buf.slice(idx + 1);
+        pending.lines.push(line);
+        // SMTP 多行响应形如 "250-..."，最后一行是 "250 ..."（第 4 字符为空格或行尾）
+        if (/^\d{3}(?: |$)/.test(line)) {
+          const cur = pending;
+          pending = null;
+          cur.resolve({ code: Number(line.slice(0, 3)), text: cur.lines.join("\n") });
+        }
+      }
+    };
+
+    const attachSocket = (s) => {
+      sock = s;
+      sock.setTimeout(15000, () => done(new Error("SMTP 连接超时（15s）")));
+      sock.on("data", onData);
+      sock.on("error", (err) => done(new Error(`SMTP 网络错误：${err.message}`)));
+      sock.on("close", () => {
+        if (!settled && pending) {
+          const cur = pending;
+          pending = null;
+          cur.reject(new Error("SMTP 连接意外断开"));
+        }
+      });
+    };
+
+    const readResp = () => new Promise((res, rej) => {
+      pending = { lines: [], resolve: res, reject: rej };
+      onData(Buffer.alloc(0));
+    });
+
+    const cmd = async (line, expectCodes) => {
+      if (line != null) sock.write(line + "\r\n", "utf8");
+      const r = await readResp();
+      const ok = Array.isArray(expectCodes) ? expectCodes.includes(r.code) : r.code === expectCodes;
+      if (!ok) throw new Error(`SMTP 响应异常 (${r.code})：${r.text.split("\n").pop()}`);
+      return r;
+    };
+
+    (async () => {
+      const firstSock = sec === "ssl"
+        ? tls.connect({ host: cleanHost, port: numPort, servername: cleanHost })
+        : net.connect({ host: cleanHost, port: numPort });
+      attachSocket(firstSock);
+
+      await cmd(null, 220);
+      let ehlo;
+      try {
+        ehlo = await cmd("EHLO traffic-dashboard.local", 250);
+      } catch {
+        ehlo = await cmd("HELO traffic-dashboard.local", 250);
+      }
+
+      if (sec === "starttls") {
+        await cmd("STARTTLS", 220);
+        sock.removeListener("data", onData);
+        const tlsSock = tls.connect({ socket: sock, servername: cleanHost });
+        buf = "";
+        attachSocket(tlsSock);
+        await new Promise((res, rej) => {
+          tlsSock.once("secureConnect", res);
+          tlsSock.once("error", rej);
+        });
+        ehlo = await cmd("EHLO traffic-dashboard.local", 250);
+      }
+
+      const authUser = String(user || "").trim();
+      const authPass = String(pass || "");
+      if (authUser && authPass) {
+        const caps = (ehlo.text || "").toUpperCase();
+        if (caps.includes("LOGIN") || !caps.includes("PLAIN")) {
+          await cmd("AUTH LOGIN", 334);
+          await cmd(Buffer.from(authUser, "utf8").toString("base64"), 334);
+          await cmd(Buffer.from(authPass, "utf8").toString("base64"), 235);
+        } else {
+          const b64 = Buffer.from(`\0${authUser}\0${authPass}`, "utf8").toString("base64");
+          await cmd(`AUTH PLAIN ${b64}`, 235);
+        }
+      }
+
+      await cmd(`MAIL FROM:<${fromAddr}>`, 250);
+      for (const rcpt of toList) {
+        await cmd(`RCPT TO:<${rcpt}>`, [250, 251]);
+      }
+      await cmd("DATA", 354);
+
+      const safeSubj = String(subject || "流量报告").replace(/[\r\n]+/g, " ").trim();
+      const b64Subj = `=?UTF-8?B?${Buffer.from(safeSubj, "utf8").toString("base64")}?=`;
+      const b64Body = Buffer.from(String(text || ""), "utf8").toString("base64").replace(/.{1,76}/g, "$&\r\n");
+      const msgId = `<${Date.now()}.${crypto.randomBytes(6).toString("hex")}@traffic-dashboard.local>`;
+      const headers = [
+        `From: <${fromAddr}>`,
+        `To: ${toList.map((a) => `<${a}>`).join(", ")}`,
+        `Subject: ${b64Subj}`,
+        `Date: ${new Date().toUTCString()}`,
+        `Message-ID: ${msgId}`,
+        "MIME-Version: 1.0",
+        "Content-Type: text/plain; charset=UTF-8",
+        "Content-Transfer-Encoding: base64",
+      ].join("\r\n");
+
+      sock.write(`${headers}\r\n\r\n${b64Body}.\r\n`, "utf8");
+      await cmd(null, 250);
+      try { await cmd("QUIT", [221, 250]); } catch {}
+      done(null, { ok: true });
+    })().catch((err) => done(err));
+  });
+}
+
+async function pushReport() {
+  const cfg = readReports();
+  const stats = buildStats({ range: cfg.days === 7 ? "7" : "30" });
+  const budget = buildBudgetDetail();
+  const text = reportMarkdown(cfg.days === 7 ? "weekly" : "daily", stats, budget);
+  const targets = cfg.targets || [];
+  const results = [];
+  for (const t of targets) {
+    try {
+      const type = String(t.type || "");
+      if (type === "webhook") {
+        await fetch(t.url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text }) });
+      } else if (type === "telegram") {
+        const token = String(t.token || ""), chat = String(t.chat || "");
+        await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ chat_id: chat, text, parse_mode: "Markdown" }),
+        });
+      } else if (type === "bark") {
+        await fetch(`${String(t.url || "").replace(/\/$/, "")}/${encodeURIComponent(cfg.title || "流量报告")}`, {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ body: text, title: cfg.title || "流量报告" }),
+        });
+      } else if (type === "email") {
+        await sendSmtpMail({
+          host: t.host,
+          port: t.port,
+          security: t.security || "ssl",
+          user: t.user,
+          pass: t.pass,
+          from: t.from,
+          to: t.to,
+          subject: cfg.title || "流量报告",
+          text,
+        });
+      }
+      results.push({ type, ok: true });
+    } catch (e) {
+      results.push({ type, ok: false, error: e.message });
+    }
+  }
+  return { ok: results.every((r) => r.ok), results, text };
 }
 
 function captureBodyFile(id, kind) {
@@ -1603,7 +1913,11 @@ function readRawBody(req, maxBytes) {
   });
 }
 
-function listCaptureFlows({ q = "", method = "", status = "", limit = "", offset = "" }) {
+function listCaptureFlows(filters = {}) {
+  const { q = "", method = "", status = "", host = "", proc = "",
+    minSize = "", maxSize = "", minDuration = "", maxDuration = "",
+    errorsOnly = false, hideStatic = false, starred = false, includeWs = true,
+    limit = "", offset = "" } = filters;
   const where = [];
   const args = [];
   if (q) {
@@ -1611,28 +1925,34 @@ function listCaptureFlows({ q = "", method = "", status = "", limit = "", offset
     const like = `%${q}%`;
     args.push(like, like, like, like);
   }
-  if (method) {
-    where.push("method = ?");
-    args.push(String(method).toUpperCase());
-  }
+  if (method) { where.push("method = ?"); args.push(String(method).toUpperCase()); }
   const s = String(status || "");
   if (/^[1-5]xx$/i.test(s)) {
     const base = Number(s[0]) * 100;
-    where.push("status BETWEEN ? AND ?");
-    args.push(base, base + 99);
-  } else if (Number(s)) {
-    where.push("status = ?");
-    args.push(Number(s));
+    where.push("status BETWEEN ? AND ?"); args.push(base, base + 99);
+  } else if (Number(s)) { where.push("status = ?"); args.push(Number(s)); }
+  if (host) { where.push("host LIKE ?"); args.push(`%${host}%`); }
+  if (proc) { where.push("proc LIKE ?"); args.push(`%${proc}%`); }
+  if (minSize !== "" && minSize != null) { where.push("resp_size >= ?"); args.push(Number(minSize) || 0); }
+  if (maxSize !== "" && maxSize != null) { where.push("resp_size <= ?"); args.push(Number(maxSize) || 0); }
+  if (minDuration !== "" && minDuration != null) { where.push("duration >= ?"); args.push(Number(minDuration) || 0); }
+  if (maxDuration !== "" && maxDuration != null) { where.push("duration <= ?"); args.push(Number(maxDuration) || 0); }
+  if (errorsOnly) where.push("status >= 400");
+  if (hideStatic) {
+    where.push("(content_type IS NULL OR (content_type NOT LIKE '%javascript%' AND content_type NOT LIKE '%text/css%' AND content_type NOT LIKE '%image/%' AND content_type NOT LIKE '%font/%' AND content_type NOT LIKE '%application/wasm%'))");
   }
+  if (starred) where.push("starred = 1");
+  if (!includeWs) where.push("(ws_kind IS NULL OR ws_kind = '')");
   const sqlWhere = where.length ? `WHERE ${where.join(" AND ")}` : "";
   const total = db.prepare(`SELECT COUNT(*) AS n FROM capture_flow ${sqlWhere}`).get(...args).n;
-  const lim = Math.min(Math.max(Number(limit) || 100, 1), 500);
+  const lim = Math.min(Math.max(Number(limit) || 100, 1), 1000);
   const off = Math.max(Number(offset) || 0, 0);
   const rows = db.prepare(
     `SELECT id, ts, method, scheme, host, port, path, url, status,
             content_type AS contentType, req_size AS reqSize, resp_size AS respSize,
             duration, client, proc, proc_path AS procPath,
-            req_body_full AS reqBodyFull, resp_body_full AS respBodyFull
+            req_body_full AS reqBodyFull, resp_body_full AS respBodyFull,
+            starred, ws_kind AS wsKind, ws_direction AS wsDirection, ws_opcode AS wsOpcode
      FROM capture_flow ${sqlWhere} ORDER BY ts DESC LIMIT ? OFFSET ?`
   ).all(...args, lim, off);
   return { total, rows, limit: lim, offset: off };
@@ -1660,6 +1980,7 @@ async function captureStatus() {
     version: capture.version || "",
     python: (await resolvePython()).exe,
     running: capture.running,
+    paused: Boolean(capture.paused),
     startedAt: capture.startedAt,
     port: CAPTURE_PORT,
     proxy: { enabled: capture.proxy.enabled, server: capture.proxy.enabled ? `127.0.0.1:${CAPTURE_PORT}` : "" },
@@ -1672,7 +1993,9 @@ async function captureStatus() {
 
 function buildStats({ range, day, q, exit, ruleType }) {
   const today = dayStr(Date.now());
-  const rangeMode = range === "all" ? "all" : (Number(range) === 30 ? 30 : 7);
+  const rangeNum = Number(range);
+  const rangeMode = range === "all" ? "all"
+    : [7, 30, 90, 365].includes(rangeNum) ? rangeNum : 7;
   const w = [];
   const a = [];
   // 顶部日期：空 = 今天（与其它页面一致），"all" = 跨天，其余为具体日期
@@ -1753,7 +2076,7 @@ function buildStats({ range, day, q, exit, ruleType }) {
       hourLabel = "全部记录";
     } else {
       minStart = Math.floor((todayStartMs - (rangeMode - 1) * 86400000) / 60000);
-      hourLabel = rangeMode === 7 ? "近 7 天" : "近 30 天";
+      hourLabel = `近 ${rangeMode} 天`;
     }
   }
   const tlRows = db
@@ -1785,6 +2108,52 @@ function buildStats({ range, day, q, exit, ruleType }) {
   let down = 0;
   for (const r of days) { up += r.up || 0; down += r.down || 0; }
 
+  // 长周期（>30 天）改用 traffic_daily 聚合，timeline 仅保留 48 小时不可靠
+  const longRange = rangeMode === "all" || rangeMode > 30;
+  const dailyAgg = days.map((r) => {
+    const ts = new Date(r.day + "T12:00:00").getTime();
+    const weekday = new Date(ts).getDay();
+    return {
+      day: r.day,
+      total: (r.up || 0) + (r.down || 0),
+      up: r.up || 0,
+      down: r.down || 0,
+      hits: r.hits || 0,
+      isWeekend: weekday === 0 || weekday === 6,
+      weekday,
+    };
+  });
+  const weekdayAgg = { weekday: 0, weekend: 0, weekdayHits: 0, weekendHits: 0 };
+  for (const d of dailyAgg) {
+    if (d.isWeekend) {
+      weekdayAgg.weekend += d.total;
+      weekdayAgg.weekendHits += d.hits;
+    } else {
+      weekdayAgg.weekday += d.total;
+      weekdayAgg.weekdayHits += d.hits;
+    }
+  }
+  // 同比：把当前区间整体往前平移一年，用 traffic_daily 对比
+  const yoy = { current: up + down, previous: 0, pct: 0 };
+  if (!singleDay && rangeMode !== "all" && days.length) {
+    const first = days[0].day;
+    const last = days[days.length - 1].day;
+    const shiftYear = (ds) => {
+      const d = new Date(ds + "T12:00:00");
+      if (Number.isNaN(d.getTime())) return ds;
+      d.setFullYear(d.getFullYear() - 1);
+      return dayStr(d.getTime());
+    };
+    const prevFirst = shiftYear(first);
+    const prevLast = shiftYear(last);
+    const prevRows = db
+      .prepare(`SELECT COALESCE(SUM(up),0) AS up, COALESCE(SUM(down),0) AS down
+                FROM traffic_daily WHERE day BETWEEN ? AND ? ${q ? "AND (proc LIKE ? OR host LIKE ? OR proxy LIKE ? OR rule LIKE ? OR rule_payload LIKE ?)" : ""}`)
+      .all(prevFirst, prevLast, ...(q ? Array(5).fill("%" + q + "%") : []));
+    for (const r of prevRows) yoy.previous += (r.up || 0) + (r.down || 0);
+    if (yoy.previous > 0) yoy.pct = ((yoy.current - yoy.previous) / yoy.previous) * 100;
+  }
+
   return {
     scope: effectiveScope,
     range: rangeMode,
@@ -1795,6 +2164,10 @@ function buildStats({ range, day, q, exit, ruleType }) {
     days,
     hours,
     heatmap,
+    longRange,
+    dailyAgg,
+    weekdayAgg,
+    yoy,
     procs,
     hosts,
     proxies,
@@ -1985,6 +2358,224 @@ function writeSubscription(obj) {
   fs.writeFileSync(SUB_FILE, JSON.stringify(obj, null, 2), "utf8");
 }
 
+/* ══════════════════════════ iKuuu 每日签到 ══════════════════════════
+ * 订阅链接只有流量信息，拿不到登录态；签到需要用户浏览器登录后导入 Cookie。
+ * saved cookie 仅落盘在 checkin.json（本机），请求时带 Cookie POST /user/checkin。
+ * 触发方式：打开「流量余额」视图时前端调用 /api/checkin?auto=1，当天已成功则跳过。
+ */
+const IKUUU_DOMAINS = ["https://ikuuu.top", "https://ikuuu.pw", "https://ikuuu.me", "https://ikuuu.one", "https://ikuuu.win", "https://ikuuu.fyi"];
+const IKUUU_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+
+function readCheckin() {
+  try {
+    const o = JSON.parse(fs.readFileSync(CHECKIN_FILE, "utf8"));
+    return o && typeof o === "object" ? o : {};
+  } catch { return {}; }
+}
+
+function writeCheckin(obj) {
+  fs.writeFileSync(CHECKIN_FILE, JSON.stringify(obj, null, 2), "utf8");
+}
+
+function localDateKey(ts = Date.now()) {
+  const d = new Date(ts);
+  const p = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
+
+function iKuuuCandidateDomains() {
+  // 订阅地址里的域名优先（用户实际使用的站点），随后是候选域名。
+  const bases = [];
+  try {
+    const sub = readSubscription();
+    if (sub.url) {
+      const host = new URL(sub.url).hostname.replace(/^www\./, "");
+      const m = host.match(/ikuuu\.[a-z.]+/i);
+      if (m) bases.push("https://" + m[0].toLowerCase());
+    }
+  } catch { /* ignore */ }
+  for (const b of IKUUU_DOMAINS) if (!bases.includes(b)) bases.push(b);
+  return bases;
+}
+
+function isAlreadySignedText(s) {
+  return /已.{0,4}(签|签到)|签到.{0,4}过|already|checked[\s-]?in|重复签到/i.test(s || "");
+}
+
+// 规范化粘贴进来的 Cookie：去掉换行/多余空格，保留 name=value 结构。
+function normalizeCookie(raw) {
+  return String(raw || "")
+    .replace(/[\r\n\t]+/g, " ")
+    .split(";")
+    .map((s) => s.trim())
+    .filter((s) => s && s.includes("="))
+    .join("; ");
+}
+
+// 判断这段 Cookie 是否真的处于登录态。返回 { authed, status, hint }
+async function probeIkuuuCookie(cookie) {
+  const ck = normalizeCookie(cookie);
+  if (!ck) return { authed: false, hint: "Cookie 为空" };
+  const hasSession = /(^|;\s*)(PHPSESSID|session)=/i.test(ck);
+  let last = null;
+  for (const base of iKuuuCandidateDomains()) {
+    try {
+      const res = await fetch(base + "/user", {
+        headers: { Cookie: ck, "User-Agent": IKUUU_UA, Accept: "text/html,*/*" },
+        redirect: "manual",
+        signal: AbortSignal.timeout(8000),
+      });
+      const loc = res.headers.get("location") || "";
+      if (res.status >= 300 && res.status < 400) {
+        last = { authed: false, status: res.status, hint: base + " 跳转到 " + (loc || "未知地址") };
+        continue;
+      }
+      if (res.status !== 200) {
+        last = { authed: false, status: res.status, hint: base + " 返回 HTTP " + res.status };
+        continue;
+      }
+      const html = await res.text();
+      // 拿到的是「最新域名」导航页，说明该域名不承载用户中心。
+      if (/iKuuuVPN最新域名/.test(html)) {
+        last = { authed: false, status: 200, hint: base + " 只是域名导航页" };
+        continue;
+      }
+      if (/\/auth\/login|name=["']?email["']?/i.test(html) && !/退出登录|logout|checkin/i.test(html)) {
+        last = { authed: false, status: 200, hint: base + " 显示登录表单" };
+        continue;
+      }
+      return { authed: true, status: 200, domain: base, hasSession };
+    } catch (e) {
+      last = { authed: false, status: 0, hint: base + " " + e.message };
+    }
+  }
+  const hintParts = [last ? last.hint : "无可用域名"];
+  if (!hasSession) hintParts.push("Cookie 里缺少 PHPSESSID，请在开发者工具里复制包含 PHPSESSID 的完整 Cookie");
+  return { authed: false, status: last ? last.status : 0, hint: hintParts.join("；") };
+}
+
+function isLoginRequiredText(s) {
+  return /未登录|请先登录|登录已过期|登录失效|重新登录|unauthori[sz]ed|not\s+login|login\s+required|session\s+expired/i.test(s || "");
+}
+
+// 分类签到接口的真实响应。不再根据 /user 的 302 直接判「过期」。
+// 返回 { state: 'success'|'already'|'expired'|'failed'|'unknown', msg, ret }
+function classifyCheckinResponse(resp, text) {
+  const status = resp.status;
+  const loc = resp.headers.get("location") || "";
+  const plain = String(text || "").replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim().slice(0, 300);
+  let data = null;
+  try { data = JSON.parse(text); } catch { /* 支持纯文本响应 */ }
+
+  // 已签到优先：即便伴随 302 或 ret=0，也算当天已完成
+  if (data && (isAlreadySignedText(data.msg || "") || /already|checked|repeat/i.test(String(data.ret || "")))) {
+    return { state: "already", msg: data.msg || "今日已签到", ret: data.ret ?? 0 };
+  }
+  if (isAlreadySignedText(plain)) return { state: "already", msg: plain, ret: data ? data.ret ?? 0 : 0 };
+  if (data && (data.ret === 1 || data.ret === true || data.code === 200 || data.success === true)) {
+    return { state: "success", msg: data.msg || data.message || "签到成功", ret: data.ret ?? null };
+  }
+  if (status >= 200 && status < 300 && data && (data.ret === 0 || data.ret === false)) {
+    if (isLoginRequiredText(data.msg || "")) return { state: "expired", msg: data.msg || "登录已过期" };
+    return { state: "failed", msg: data.msg || "签到失败", ret: data.ret };
+  }
+  if (status === 401 || status === 403 || isLoginRequiredText(plain)) {
+    return { state: "expired", msg: plain || "登录已过期，请重新导入 Cookie" };
+  }
+  if (status === 301 || status === 302 || status === 303 || status === 307 || status === 308) {
+    if (/\/auth\/login|\/login/i.test(loc)) {
+      return { state: "redirect-login", msg: "该域名要求登录（" + loc + "），继续尝试其他域名" };
+    }
+    return { state: "failed", msg: "签到接口发生跳转：" + (loc || "未知地址") };
+  }
+  if (data) return { state: "failed", msg: data.msg || data.message || `签到失败（HTTP ${status}）`, ret: data.ret ?? null };
+  if (plain) return { state: "failed", msg: `签到接口返回（HTTP ${status}）：${plain}` };
+  return { state: "failed", msg: `签到接口返回空响应（HTTP ${status}）` };
+}
+
+async function doIkuuuCheckin(force = false) {
+  const cfg = readCheckin();
+  const today = localDateKey();
+  if (!force && (cfg.lastSuccessDay === today || cfg.manualDay === today)) {
+    return { ok: true, skipped: true, reason: "今日已签到", last: cfg.lastResult, at: cfg.lastAt || null };
+  }
+  const cookie = normalizeCookie(cfg.cookie);
+  if (!cookie) return { ok: false, error: "尚未导入 iKuuu Cookie" };
+
+  // 先用 /user 找到真正承载用户中心的域名并确认登录态；
+  // 域名导航页（如 ikuuu.me）签到时只会返回 405，不该被算作「过期」。
+  const probe = await probeIkuuuCookie(cookie);
+  if (!probe.authed) {
+    const out = {
+      ok: false,
+      error: "Cookie 未通过登录校验：" + (probe.hint || "未知原因") + "。若你已手动签到，可点「我已在网站签到」",
+      needRelogin: true,
+      at: Date.now(),
+    };
+    const next = { ...cfg, cookie, cookieProbe: { authed: false, hint: probe.hint || "", at: Date.now() }, lastResult: { ok: false, msg: out.error }, lastAt: out.at };
+    writeCheckin(next);
+    return out;
+  }
+
+  const bases = [probe.domain, ...iKuuuCandidateDomains().filter((b) => b !== probe.domain)];
+  const lastErrors = [];
+  let out = null;
+
+  for (const base of bases) {
+    try {
+      const headers = {
+        "Cookie": cookie,
+        "User-Agent": IKUUU_UA,
+        "Accept": "application/json, text/javascript, */*; q=0.01",
+        "X-Requested-With": "XMLHttpRequest",
+        "Referer": base + "/user",
+        "Origin": base,
+      };
+      const resp = await fetch(base + "/user/checkin", {
+        method: "POST", headers, redirect: "manual", signal: AbortSignal.timeout(8000),
+      });
+      const text = await resp.text();
+      const result = classifyCheckinResponse(resp, text);
+      if (result.state === "success" || result.state === "already") {
+        out = {
+          ok: true,
+          already: result.state === "already",
+          msg: result.msg,
+          ret: result.ret,
+          domain: base,
+          at: Date.now(),
+        };
+        break;
+      }
+      if (result.state !== "redirect-login") {
+        lastErrors.push(base.replace(/^https:\/\//, "") + ": " + result.msg);
+      }
+    } catch (e) {
+      lastErrors.push(base.replace(/^https:\/\//, "") + ": " + (e.name === "TimeoutError" ? "请求超时（8s）" : e.message));
+    }
+  }
+
+  if (!out) {
+    out = {
+      ok: false,
+      error: (lastErrors.join("；") || "签到接口没有返回成功结果") + "。若你已在网站手动签到，可点「我已在网站签到」",
+      at: Date.now(),
+    };
+  }
+
+  // 落盘状态（只保存摘要，不把完整响应写死）
+  const next = {
+    ...cfg,
+    cookie,
+    lastResult: { ok: out.ok, msg: out.msg || out.error, ret: out.ret ?? null },
+    lastAt: out.at,
+    lastDomain: out.domain || probe.domain || null,
+  };
+  if (out.ok) next.lastSuccessDay = today;
+  writeCheckin(next);
+  return out;
+}
+
 /* ══════════════════════════ 流量预算 ══════════════════════════
  * 用户自设的日 / 月流量配额（字节），落盘在 budget.json。
  * 只做「用了多少 / 配额的百分之几」的呈现与超限高亮，不阻断任何流量。
@@ -2000,9 +2591,12 @@ function readBudget() {
       const n = Math.floor(Number(v));
       return Number.isFinite(n) && n > 0 ? Math.min(n, BUDGET_MAX) : 0;
     };
-    return { day: num(j.day), month: num(j.month), warn: num(j.warn) || 80 };
+    return {
+      day: num(j.day), month: num(j.month), warn: num(j.warn) || 80,
+      limits: Array.isArray(j.limits) ? j.limits.slice(0, 50) : [],
+    };
   } catch {
-    return { day: 0, month: 0, warn: 80 };
+    return { day: 0, month: 0, warn: 80, limits: [] };
   }
 }
 
@@ -2012,6 +2606,11 @@ function writeBudget(obj) {
     day: Math.min(BUDGET_MAX, Math.max(0, Math.floor(Number(obj.day) || 0))),
     month: Math.min(BUDGET_MAX, Math.max(0, Math.floor(Number(obj.month) || 0))),
     warn,
+    limits: (Array.isArray(obj.limits) ? obj.limits : []).slice(0, 50).map((x) => ({
+      type: x.type === "host" ? "host" : "proc",
+      key: String(x.key || "").trim().slice(0, 200),
+      limit: Math.min(BUDGET_MAX, Math.max(0, Math.floor(Number(x.limit) || 0))),
+    })).filter((x) => x.key && x.limit > 0),
   };
   fs.writeFileSync(BUDGET_FILE, JSON.stringify(saved, null, 2), "utf8");
   return saved;
@@ -2057,6 +2656,73 @@ function buildBudgetStatus(today) {
     };
   };
   return { day: item(b.day, u.dayUsed), month: item(b.month, u.monthUsed), warn: b.warn, monthLabel: u.month };
+}
+
+const REPORTS_FILE = path.join(ROOT, "reports.json");
+
+function readReports() {
+  try {
+    const j = JSON.parse(fs.readFileSync(REPORTS_FILE, "utf8"));
+    return {
+      enabled: Boolean(j.enabled),
+      days: Number(j.days) === 7 ? 7 : 30,
+      hour: Math.min(Math.max(Number(j.hour) || 9, 0), 23),
+      title: String(j.title || "流量报告"),
+      targets: Array.isArray(j.targets) ? j.targets : [],
+    };
+  } catch {
+    return { enabled: false, days: 30, hour: 9, title: "流量报告", targets: [] };
+  }
+}
+
+function writeReports(obj) {
+  const saved = {
+    enabled: Boolean(obj.enabled),
+    days: Number(obj.days) === 7 ? 7 : 30,
+    hour: Math.min(Math.max(Number(obj.hour) || 9, 0), 23),
+    title: String(obj.title || "流量报告").slice(0, 100),
+    targets: (Array.isArray(obj.targets) ? obj.targets : []).slice(0, 10).map((t) => ({
+      type: ["webhook", "telegram", "bark", "email"].includes(t.type) ? t.type : "webhook",
+      url: String(t.url || "").slice(0, 500),
+      token: String(t.token || "").slice(0, 200),
+      chat: String(t.chat || "").slice(0, 100),
+      host: String(t.host || "").slice(0, 200),
+      port: Number(t.port) > 0 && Number(t.port) <= 65535 ? Number(t.port) : 465,
+      security: ["ssl", "starttls", "none"].includes(t.security) ? t.security : "ssl",
+      user: String(t.user || "").slice(0, 200),
+      pass: String(t.pass || "").slice(0, 200),
+      from: String(t.from || "").slice(0, 200),
+      to: String(t.to || "").slice(0, 500),
+    })),
+  };
+  fs.writeFileSync(REPORTS_FILE, JSON.stringify(saved, null, 2), "utf8");
+  return saved;
+}
+
+/** 数据库维护：备份 / 恢复 / VACUUM / 导出全量 CSV */
+function dbBackup() {
+  fs.mkdirSync(path.join(ROOT, "backups"), { recursive: true });
+  const dest = path.join(ROOT, "backups", `traffic-${Date.now()}.db`);
+  db.exec("VACUUM INTO '" + dest.replace(/'/g, "''") + "'");
+  return { file: dest, size: fs.statSync(dest).size };
+}
+
+function dbVacuum() {
+  db.exec("VACUUM");
+  return { ok: true, size: fs.statSync(DB_FILE).size };
+}
+
+function exportCsv(table) {
+  const allowed = ["traffic_daily", "timeline", "events", "conn_log", "capture_flow"];
+  if (!allowed.includes(table)) throw new Error("不支持导出的表");
+  const rows = db.prepare(`SELECT * FROM ${table} LIMIT 200000`).all();
+  if (!rows.length) return "";
+  const cols = Object.keys(rows[0]);
+  const esc = (v) => {
+    const s = v == null ? "" : String(v);
+    return /[",\r\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+  };
+  return [cols.join(","), ...rows.map((r) => cols.map((c) => esc(r[c])).join(","))].join("\r\n");
 }
 
 function parseUserinfoHeader(header) {
@@ -2267,10 +2933,11 @@ async function buildRuleDetail() {
 /* ══════════════════════════ 节点测速 / 切换 / 断开 ══════════════════════════ */
 
 const DELAY_URL = "http://www.gstatic.com/generate_204";
-const DELAY_CONCURRENCY = 8;
+// 节点测速是「网络等待」型任务，并发越高总耗时越短；16 路对内核与命名管道都比较温和。
+const DELAY_CONCURRENCY = 16;
 
 function delayQuery(timeout) {
-  const t = Math.min(15000, Math.max(1000, Number(timeout) || 5000));
+  const t = Math.min(15000, Math.max(1000, Number(timeout) || 3000));
   return `?timeout=${t}&url=${encodeURIComponent(DELAY_URL)}`;
 }
 
@@ -2285,30 +2952,38 @@ async function delayNode(name, timeout) {
   }
 }
 
-/** 整组测速：先取该组的成员，再按 DELAY_CONCURRENCY 并发逐个测 */
+/** 批量测速：去重后按 DELAY_CONCURRENCY 并发，避免同一个节点被多个组重复测 */
+async function delayMany(names, timeout) {
+  const uniq = [...new Set((Array.isArray(names) ? names : [])
+    .map((n) => String(n || "").trim())
+    .filter((n) => n && n !== "DIRECT" && n !== "REJECT"))];
+  const results = new Array(uniq.length);
+  let cursor = 0;
+  const started = Date.now();
+  const worker = async () => {
+    while (cursor < uniq.length) {
+      const i = cursor++;
+      results[i] = await delayNode(uniq[i], timeout);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(DELAY_CONCURRENCY, uniq.length) }, worker));
+  const alive = results.filter((r) => r && r.ok);
+  return {
+    total: uniq.length,
+    alive: alive.length,
+    failed: uniq.length - alive.length,
+    fastest: alive.length ? alive.reduce((a, b) => (b.delay < a.delay ? b : a)) : null,
+    results,
+    elapsed: Date.now() - started,
+  };
+}
+
+/** 整组测速：先取该组的成员，再按去重后的并发批量测 */
 async function delayGroup(group, timeout) {
   const p = await apiGet("/proxies");
   const g = (p.proxies || {})[group];
   if (!g || !Array.isArray(g.all)) throw new Error(`代理组不存在：${group}`);
-  const names = g.all.filter((n) => n !== "DIRECT" && n !== "REJECT");
-  const results = new Array(names.length);
-  let cursor = 0;
-  const worker = async () => {
-    while (cursor < names.length) {
-      const i = cursor++;
-      results[i] = await delayNode(names[i], timeout);
-    }
-  };
-  await Promise.all(Array.from({ length: Math.min(DELAY_CONCURRENCY, names.length) }, worker));
-  const alive = results.filter((r) => r && r.ok);
-  return {
-    group,
-    total: names.length,
-    alive: alive.length,
-    failed: names.length - alive.length,
-    fastest: alive.length ? alive.reduce((a, b) => (b.delay < a.delay ? b : a)) : null,
-    results,
-  };
+  return { group, ...(await delayMany(g.all, timeout)) };
 }
 
 async function selectProxy(group, name) {
@@ -2534,6 +3209,16 @@ const server = http.createServer(async (req, res) => {
           q: url.searchParams.get("q") || "",
           method: url.searchParams.get("method") || "",
           status: url.searchParams.get("status") || "",
+          host: url.searchParams.get("host") || "",
+          proc: url.searchParams.get("proc") || "",
+          minSize: url.searchParams.get("minSize") || "",
+          maxSize: url.searchParams.get("maxSize") || "",
+          minDuration: url.searchParams.get("minDuration") || "",
+          maxDuration: url.searchParams.get("maxDuration") || "",
+          errorsOnly: url.searchParams.get("errorsOnly") === "1",
+          hideStatic: url.searchParams.get("hideStatic") === "1",
+          starred: url.searchParams.get("starred") === "1",
+          includeWs: url.searchParams.get("includeWs") !== "0",
           limit: url.searchParams.get("limit") || "",
           offset: url.searchParams.get("offset") || "",
         }));
@@ -2559,6 +3244,50 @@ const server = http.createServer(async (req, res) => {
       }
     }
 
+    if (url.pathname === "/api/capture/body/inline" && req.method === "GET") {
+      const id = url.searchParams.get("id") || "";
+      const kind = url.searchParams.get("kind") === "req" ? "req" : "resp";
+      const file = captureBodyFile(id, kind);
+      if (!fs.existsSync(file)) return json(res, 404, { error: "该请求正文未保存完整内容" });
+      const row = db.prepare("SELECT * FROM capture_flow WHERE id = ?").get(id);
+      if (!row) return json(res, 404, { error: "未找到该请求" });
+      const buf = fs.readFileSync(file);
+      const type = kind === "req"
+        ? (String(row.req_headers || "").match(/"content-type":"([^"]+)"/i) || [])[1]
+        : row.content_type;
+      const mime = String(type || "").toLowerCase();
+      if (mime.startsWith("image/")) {
+        res.writeHead(200, { "Content-Type": mime, "Content-Length": buf.length });
+        return res.end(buf);
+      }
+      let charset = "utf-8";
+      const m = /charset\s*=\s*["']?([\w-]+)/i.exec(String(type || ""));
+      if (m) charset = m[1].toLowerCase();
+      res.writeHead(200, {
+        "Content-Type": "text/plain; charset=utf-8",
+        "Content-Length": buf.length,
+        "X-Detected-Charset": charset,
+      });
+      return res.end(buf.toString(charset === "utf-8" ? "utf8" : charset, "replace"));
+    }
+
+    if (url.pathname === "/api/capture/body/hex" && req.method === "GET") {
+      const id = url.searchParams.get("id") || "";
+      const kind = url.searchParams.get("kind") === "req" ? "req" : "resp";
+      const file = captureBodyFile(id, kind);
+      if (!fs.existsSync(file)) return json(res, 404, { error: "未找到正文文件" });
+      const buf = fs.readFileSync(file).slice(0, 4096);
+      const lines = [];
+      for (let i = 0; i < buf.length; i += 16) {
+        const chunk = buf.slice(i, i + 16);
+        const hex = [...chunk].map((b) => b.toString(16).padStart(2, "0")).join(" ").padEnd(47, " ");
+        const ascii = [...chunk].map((b) => (b >= 32 && b <= 126 ? String.fromCharCode(b) : ".")).join("");
+        lines.push(`${i.toString(16).padStart(8, "0")}  ${hex}  |${ascii}|`);
+      }
+      res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
+      return res.end(lines.join("\n"));
+    }
+
     if (url.pathname === "/api/capture/body" && req.method === "GET") {
       const id = url.searchParams.get("id") || "";
       const kind = url.searchParams.get("kind") === "req" ? "req" : "resp";
@@ -2581,15 +3310,82 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname === "/api/capture/delete" && req.method === "POST") {
       try {
         const body = await readJsonBody(req);
-        const id = String(body.id || "");
-        if (!id) return json(res, 400, { error: "缺少 id" });
-        db.prepare("DELETE FROM capture_flow WHERE id = ?").run(id);
-        for (const kind of ["req", "resp"]) {
-          try { fs.unlinkSync(captureBodyFile(id, kind)); } catch { /* ignore */ }
+        const ids = Array.isArray(body.ids) ? body.ids.map(String) : (body.id ? [String(body.id)] : []);
+        if (!ids.length) return json(res, 400, { error: "缺少 id" });
+        for (const id of ids) {
+          db.prepare("DELETE FROM capture_flow WHERE id = ?").run(id);
+          for (const kind of ["req", "resp"]) {
+            try { fs.unlinkSync(captureBodyFile(id, kind)); } catch { /* ignore */ }
+          }
         }
-        return json(res, 200, { ok: true });
+        return json(res, 200, { ok: true, deleted: ids.length });
       } catch (e) {
         return json(res, 500, { error: e.message });
+      }
+    }
+
+    if (url.pathname === "/api/capture/replay" && req.method === "POST") {
+      try {
+        const body = await readJsonBody(req);
+        const id = String(body.id || "");
+        if (!id) return json(res, 400, { error: "缺少 id" });
+        const result = await replayCaptureFlow(id, body);
+        return json(res, 200, { ok: true, ...result });
+      } catch (e) {
+        return json(res, e.statusCode || 500, { error: e.message });
+      }
+    }
+
+    if (url.pathname === "/api/capture/star" && req.method === "POST") {
+      try {
+        const body = await readJsonBody(req);
+        const ids = Array.isArray(body.ids) ? body.ids.map(String) : (body.id ? [String(body.id)] : []);
+        const value = body.starred === false ? 0 : 1;
+        if (!ids.length) return json(res, 400, { error: "缺少 id" });
+        const st = db.prepare("UPDATE capture_flow SET starred = ? WHERE id = ?");
+        for (const id of ids) st.run(value, id);
+        return json(res, 200, { ok: true, updated: ids.length, starred: value });
+      } catch (e) {
+        return json(res, 500, { error: e.message });
+      }
+    }
+
+    if (url.pathname === "/api/capture/pause" && req.method === "POST") {
+      try {
+        const body = await readJsonBody(req);
+        capture.paused = Boolean(body.paused);
+        return json(res, 200, await captureStatus());
+      } catch (e) {
+        return json(res, 500, { error: e.message });
+      }
+    }
+
+    if (url.pathname === "/api/capture/rules/from-hosts" && req.method === "POST") {
+      try {
+        const body = await readJsonBody(req);
+        const hosts = Array.isArray(body.hosts) ? body.hosts : [];
+        const action = ["proxy", "direct", "reject"].includes(body.action) ? body.action : "proxy";
+        const rules = captureRulesFromHosts(hosts, action);
+        const applied = [];
+        const failed = [];
+        for (const rule of rules) {
+          try {
+            const old = fs.readFileSync(RUNTIME_CFG, "utf8");
+            const next = modifyRulesYaml(old, "add", rule);
+            if (next === old) { failed.push({ rule, error: "规则已存在或配置无变化" }); continue; }
+            fs.writeFileSync(RUNTIME_CFG + ".bak-traffic", old, "utf8");
+            fs.writeFileSync(RUNTIME_CFG + ".tmp", next, "utf8");
+            fs.renameSync(RUNTIME_CFG + ".tmp", RUNTIME_CFG);
+            await apiWrite("PUT", "/configs?force=true", { payload: next });
+            applied.push(rule);
+          } catch (e) {
+            failed.push({ rule, error: e.message });
+          }
+        }
+        logEvent("system", `抓包联动生成 ${action} 规则 ${applied.length} 条`);
+        return json(res, 200, { ok: !failed.length, action, applied, failed, count: applied.length });
+      } catch (e) {
+        return json(res, e.statusCode || 500, { error: e.message });
       }
     }
 
@@ -2738,6 +3534,21 @@ const server = http.createServer(async (req, res) => {
       }
     }
 
+    /* ── 批量测速（POST /api/clash/delay-batch { names, timeout }） ──
+     * 「全部测速」会同时覆盖多个代理组，组间节点大量重复；
+     * 统一在服务端去重后一次并发跑完，避免前端逐个组排队。 */
+    if (url.pathname === "/api/clash/delay-batch" && req.method === "POST") {
+      try {
+        const body = await readJsonBody(req, 256 * 1024);
+        const names = Array.isArray(body.names) ? body.names : [];
+        if (!names.length) return json(res, 400, { error: "names 不能为空" });
+        if (names.length > 1000) return json(res, 400, { error: "一次最多测速 1000 个节点" });
+        return json(res, 200, { ok: true, ...(await delayMany(names, body.timeout)) });
+      } catch (e) {
+        return json(res, e.statusCode || 500, { error: e.message });
+      }
+    }
+
     /* ── 切换代理组节点 ── */
     if (url.pathname === "/api/clash/select" && req.method === "POST") {
       try {
@@ -2764,7 +3575,7 @@ const server = http.createServer(async (req, res) => {
       }
     }
 
-    /* ── 流量预算 ── */
+    /* ── 流量预算（含按进程/域名日限额） ── */
     if (url.pathname === "/api/budget") {
       try {
         if (req.method === "POST") {
@@ -2773,11 +3584,104 @@ const server = http.createServer(async (req, res) => {
           const dayLabel = saved.day ? fmtBytes(saved.day) : "未设";
           const monthLabel = saved.month ? fmtBytes(saved.month) : "未设";
           logEvent("system", `更新流量预算：日 ${dayLabel} / 月 ${monthLabel}`);
-          return json(res, 200, { ok: true, budget: saved, status: buildBudgetStatus() });
+          return json(res, 200, { ok: true, budget: saved, status: buildBudgetDetail() });
         }
-        return json(res, 200, { budget: readBudget(), status: buildBudgetStatus() });
+        return json(res, 200, { budget: readBudget(), status: buildBudgetDetail() });
       } catch (e) {
         return json(res, e.statusCode || 500, { error: e.message });
+      }
+    }
+
+    /* ── 定时报告配置 / 立即推送 ── */
+    if (url.pathname === "/api/reports") {
+      try {
+        if (req.method === "POST") {
+          const cfg = writeReports(await readJsonBody(req));
+          return json(res, 200, { ok: true, config: cfg });
+        }
+        return json(res, 200, { config: readReports() });
+      } catch (e) {
+        return json(res, 500, { error: e.message });
+      }
+    }
+    if (url.pathname === "/api/reports/push" && req.method === "POST") {
+      try {
+        return json(res, 200, await pushReport());
+      } catch (e) {
+        return json(res, 500, { error: e.message });
+      }
+    }
+
+    /* ── 数据库维护：备份 / 恢复 / VACUUM / 导出 CSV ── */
+    if (url.pathname === "/api/db/backup" && req.method === "POST") {
+      try {
+        return json(res, 200, { ok: true, ...dbBackup() });
+      } catch (e) {
+        return json(res, 500, { error: e.message });
+      }
+    }
+    if (url.pathname === "/api/db/vacuum" && req.method === "POST") {
+      try {
+        return json(res, 200, dbVacuum());
+      } catch (e) {
+        return json(res, 500, { error: e.message });
+      }
+    }
+    if (url.pathname === "/api/db/csv" && req.method === "GET") {
+      try {
+        const table = url.searchParams.get("table") || "traffic_daily";
+        const csv = exportCsv(table);
+        res.writeHead(200, {
+          "Content-Type": "text/csv; charset=utf-8",
+          "Content-Disposition": `attachment; filename="${table}.csv"`,
+        });
+        return res.end("\ufeff" + csv);
+      } catch (e) {
+        return json(res, 400, { error: e.message });
+      }
+    }
+    if (url.pathname === "/api/db/backups" && req.method === "GET") {
+      try {
+        const dir = path.join(ROOT, "backups");
+        const files = fs.existsSync(dir)
+          ? fs.readdirSync(dir).filter((f) => /^traffic-\d+\.db$/.test(f))
+            .map((f) => ({ file: f, size: fs.statSync(path.join(dir, f)).size, mtime: fs.statSync(path.join(dir, f)).mtimeMs }))
+            .sort((a, b) => b.mtime - a.mtime)
+          : [];
+        return json(res, 200, { files });
+      } catch (e) {
+        return json(res, 500, { error: e.message });
+      }
+    }
+    if (url.pathname === "/api/db/restore" && req.method === "POST") {
+      try {
+        const obj = await readJsonBody(req);
+        const file = path.basename(String(obj.file || ""));
+        if (!/^traffic-\d+\.db$/.test(file)) return json(res, 400, { error: "无效的备份文件名" });
+        const src = path.join(ROOT, "backups", file);
+        if (!fs.existsSync(src)) return json(res, 404, { error: "备份文件不存在" });
+        // 先备份当前库，再用 ATTACH 逐表覆盖（不关闭主连接，避免 prepare 缓存失效）
+        dbBackup();
+        const safeSrc = src.replace(/'/g, "''");
+        db.exec(`ATTACH DATABASE '${safeSrc}' AS restore_src`);
+        try {
+          const tables = ["traffic_daily", "timeline", "events", "conn_seen", "minute_agg", "kernel_day", "conn_log", "capture_flow"];
+          db.exec("BEGIN");
+          for (const t of tables) {
+            db.exec(`DELETE FROM ${t}`);
+            db.exec(`INSERT INTO ${t} SELECT * FROM restore_src.${t}`);
+          }
+          db.exec("COMMIT");
+        } catch (e) {
+          try { db.exec("ROLLBACK"); } catch { /* ignore */ }
+          throw e;
+        } finally {
+          db.exec("DETACH DATABASE restore_src");
+        }
+        logEvent("system", `数据库已从 ${file} 恢复`);
+        return json(res, 200, { ok: true, file });
+      } catch (e) {
+        return json(res, 500, { error: e.message });
       }
     }
 
@@ -2823,6 +3727,77 @@ const server = http.createServer(async (req, res) => {
         });
       } catch (e) {
         return json(res, 500, { error: e.message });
+      }
+    }
+
+    /* ── iKuuu 自动签到 ── */
+    if (url.pathname === "/api/checkin") {
+      try {
+        if (req.method === "GET") {
+          const cfg = readCheckin();
+          const auto = url.searchParams.get("auto") === "1";
+          const result = auto ? await doIkuuuCheckin(false) : null;
+          return json(res, 200, {
+            configured: Boolean(cfg.cookie && cfg.cookie.trim()),
+            cookieMasked: cfg.cookie ? String(cfg.cookie).slice(0, 8) + "…" : "",
+            cookieProbe: cfg.cookieProbe || null,
+            lastSuccessDay: cfg.lastSuccessDay || null,
+            manualDay: cfg.manualDay || null,
+            today: localDateKey(),
+            last: cfg.lastResult || null,
+            lastAt: cfg.lastAt || null,
+            result,
+          });
+        }
+        if (req.method === "POST") {
+          const obj = await readJsonBody(req, 64 * 1024);
+          const action = String(obj.action || "");
+          if (action === "save") {
+            const cookie = normalizeCookie(obj.cookie);
+            if (!cookie) return json(res, 400, { error: "Cookie 不能为空" });
+            const probe = await probeIkuuuCookie(cookie);
+            const cfg = readCheckin();
+            const next = { ...cfg, cookie, cookieProbe: { authed: probe.authed, hint: probe.hint || "", at: Date.now() } };
+            writeCheckin(next);
+            return json(res, 200, {
+              ok: true,
+              configured: true,
+              cookieMasked: cookie.slice(0, 8) + "…",
+              authed: probe.authed,
+              hint: probe.hint || "",
+              warning: probe.authed ? "" : "Cookie 已保存，但当前未通过登录校验：" + (probe.hint || ""),
+            });
+          }
+          if (action === "probe") {
+            const cfg = readCheckin();
+            if (!cfg.cookie) return json(res, 400, { error: "尚未导入 Cookie" });
+            const probe = await probeIkuuuCookie(cfg.cookie);
+            cfg.cookieProbe = { authed: probe.authed, hint: probe.hint || "", at: Date.now() };
+            writeCheckin(cfg);
+            return json(res, 200, probe);
+          }
+          if (action === "clear") {
+            const cfg = readCheckin();
+            writeCheckin({ cookie: "", lastResult: cfg.lastResult, lastAt: cfg.lastAt, lastSuccessDay: cfg.lastSuccessDay, manualDay: cfg.manualDay });
+            return json(res, 200, { ok: true, configured: false });
+          }
+          if (action === "run") {
+            const result = await doIkuuuCheckin(true);
+            return json(res, result.ok ? 200 : 500, result);
+          }
+          if (action === "mark-done") {
+            // 用户已经在网站手动签到时，标记今天已完成，自动签到不再打扰。
+            const cfg = readCheckin();
+            cfg.manualDay = localDateKey();
+            cfg.lastResult = { ok: true, msg: "用户手动标记今日已签到" };
+            cfg.lastAt = Date.now();
+            writeCheckin(cfg);
+            return json(res, 200, { ok: true, manualDay: cfg.manualDay });
+          }
+          return json(res, 400, { error: "未知操作" });
+        }
+      } catch (e) {
+        return json(res, e.statusCode || 500, { error: e.message });
       }
     }
 
@@ -2933,6 +3908,20 @@ const server = http.createServer(async (req, res) => {
   // 保留策略独立兜底：即使内核长期离线、poll 不再清理，也每小时执行一次过期数据清理
   try { pruneRetention(); } catch { /* ignore */ }
   setInterval(() => { try { pruneRetention(); } catch { /* ignore */ } }, 60 * 60 * 1000).unref();
+
+  // 定时报告：按配置的小时每天推送一次（webhook/telegram/bark）
+  let lastReportDay = "";
+  setInterval(() => {
+    try {
+      const cfg = readReports();
+      if (!cfg.enabled || !cfg.targets.length) return;
+      const now = new Date();
+      const key = dayStr(now.getTime());
+      if (now.getHours() !== cfg.hour || lastReportDay === key) return;
+      lastReportDay = key;
+      pushReport().catch((e) => console.error("定时报告推送失败：", e.message));
+    } catch { /* ignore */ }
+  }, 5 * 60 * 1000).unref();
 
   server.listen(PORT, "127.0.0.1", () => {
     console.log(`流量转发台 → http://127.0.0.1:${PORT}`);

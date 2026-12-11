@@ -7,7 +7,7 @@ import {
 import { isAbortError } from "./format.js";
 import { toast } from "./vendor/richuff-ui/vanilla/index.js";
 
-export const TABS = ["chain", "procs", "hosts", "routes", "stats", "clash", "records", "capture"];
+export const TABS = ["chain", "procs", "hosts", "routes", "stats", "clash", "records", "capture", "manage"];
 export const CLASH_VIEWS = ["status", "proxies", "rules", "files", "quota"];
 export const THEME_KEY = "traffic-ledger-theme";
 

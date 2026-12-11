@@ -129,6 +129,30 @@ export function saveSubscriptionApi(payload) {
   return requestJson("sub", "/api/clash/subscription", { priority: true, method: "POST", body: payload });
 }
 
+export function fetchCheckinApi(auto = false) {
+  return requestJson("checkin", "/api/checkin" + (auto ? "?auto=1" : ""), { priority: true });
+}
+
+export function saveCheckinCookieApi(cookie) {
+  return requestJson("checkin", "/api/checkin", { priority: true, method: "POST", body: { action: "save", cookie } });
+}
+
+export function clearCheckinCookieApi() {
+  return requestJson("checkin", "/api/checkin", { priority: true, method: "POST", body: { action: "clear" } });
+}
+
+export function runCheckinApi() {
+  return requestJson("checkin", "/api/checkin", { priority: true, method: "POST", body: { action: "run" } });
+}
+
+export function markCheckinDoneApi() {
+  return requestJson("checkin", "/api/checkin", { priority: true, method: "POST", body: { action: "mark-done" } });
+}
+
+export function probeCheckinApi() {
+  return requestJson("checkin", "/api/checkin", { priority: true, method: "POST", body: { action: "probe" } });
+}
+
 export function saveRuleApi(payload) {
   return requestJson("rule", "/api/clash/rules", { priority: true, method: "POST", body: payload });
 }
@@ -141,9 +165,18 @@ export function delayNodeApi(name, timeout = 5000) {
   return requestJson("delay-node", "/api/clash/delay?" + p.toString(), { priority: true });
 }
 
-export function delayGroupApi(group, timeout = 5000) {
+export function delayGroupApi(group, timeout = 3000) {
   const p = new URLSearchParams({ group, timeout: String(timeout) });
   return requestJson("delay-group", "/api/clash/delay?" + p.toString(), { priority: true });
+}
+
+/** 批量测速：服务端去重后并发执行，适合整组/全部测速 */
+export function delayBatchApi(names, timeout = 3000, slot = "delay-batch") {
+  return requestJson(slot, "/api/clash/delay-batch", {
+    priority: true,
+    method: "POST",
+    body: { names, timeout },
+  });
 }
 
 export function selectProxyApi(group, name) {
@@ -164,4 +197,59 @@ export function fetchBudgetApi() {
 
 export function saveBudgetApi(payload) {
   return requestJson("budget", "/api/budget", { priority: true, method: "POST", body: payload });
+}
+
+/* ── 抓包增强：重放 / 收藏 / 暂停 / 一键生成规则 ── */
+export function replayCaptureFlowApi(id, patch = {}) {
+  return requestJson("capture-replay", "/api/capture/replay", {
+    priority: true, method: "POST", body: { id, ...patch },
+  });
+}
+
+export function starCaptureFlowApi(ids, starred = true) {
+  return requestJson("capture-star", "/api/capture/star", {
+    priority: true, method: "POST", body: { ids, starred },
+  });
+}
+
+export function pauseCaptureApi(paused) {
+  return requestJson("capture-pause", "/api/capture/pause", {
+    priority: true, method: "POST", body: { paused },
+  });
+}
+
+export function captureRulesFromHostsApi(hosts, action = "proxy") {
+  return requestJson("capture-rules", "/api/capture/rules/from-hosts", {
+    priority: true, method: "POST", body: { hosts, action },
+  });
+}
+
+/* ── 定时报告 ── */
+export function fetchReportsApi() {
+  return requestJson("reports", "/api/reports", { priority: true });
+}
+
+export function saveReportsApi(payload) {
+  return requestJson("reports", "/api/reports", { priority: true, method: "POST", body: payload });
+}
+
+export function pushReportApi() {
+  return requestJson("report-push", "/api/reports/push", { priority: true, method: "POST", body: {} });
+}
+
+/* ── 数据库维护 ── */
+export function dbBackupApi() {
+  return requestJson("db-backup", "/api/db/backup", { priority: true, method: "POST", body: {} });
+}
+
+export function dbVacuumApi() {
+  return requestJson("db-vacuum", "/api/db/vacuum", { priority: true, method: "POST", body: {} });
+}
+
+export function dbRestoreApi(file) {
+  return requestJson("db-restore", "/api/db/restore", { priority: true, method: "POST", body: { file } });
+}
+
+export function fetchDbBackupsApi() {
+  return requestJson("db-backups", "/api/db/backups", { priority: true });
 }

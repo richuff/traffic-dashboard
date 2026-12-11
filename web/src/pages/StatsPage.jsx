@@ -36,6 +36,8 @@ export default function StatsPage({ active, store }) {
             {[
               { r: 7, label: "近 7 天" },
               { r: 30, label: "近 30 天" },
+              { r: 90, label: "近 90 天" },
+              { r: 365, label: "近一年" },
               { r: "all", label: "全部" },
             ].map((o) => (
               <button
@@ -68,6 +70,26 @@ export default function StatsPage({ active, store }) {
               <StatsReadout label="日均消耗" num={avgP.num} unit={avgP.unit} sub="按有记录天数" />
               <StatsReadout label="单日峰值" num={peakP ? peakP.num : "—"} unit={peakP ? peakP.unit : ""} sub={peak ? peak.day : "无记录"} cls="is-peak" />
             </div>
+
+            {s.yoy && s.yoy.previous > 0 ? (
+              <div className="stats-extra-strip">
+                <span>同比去年同期：<b className={s.yoy.pct >= 0 ? "is-up" : "is-down"}>{s.yoy.pct >= 0 ? "+" : ""}{s.yoy.pct.toFixed(1)}%</b></span>
+                <span>工作日 {(() => { const p = fmtBytesParts(s.weekdayAgg.weekday); return p.num + " " + p.unit; })()} / 周末 {(() => { const p = fmtBytesParts(s.weekdayAgg.weekend); return p.num + " " + p.unit; })()}</span>
+              </div>
+            ) : null}
+
+            {s.longRange ? (
+              <section className="stats-block">
+                <h4 className="stats-block-title">长周期趋势 <small>基于 traffic_daily 日聚合（timeline 仅保留 48 小时）</small></h4>
+                <BarChart
+                  rows={s.dailyAgg || []}
+                  valueOf={(r) => r.total}
+                  labelOf={(r) => r.day.slice(5)}
+                  theme={store.theme}
+                  active={active}
+                />
+              </section>
+            ) : null}
 
             <section className="stats-block">
               <h4 className="stats-block-title">流量趋势折线 <small>下行 / 上行对比，鼠标悬停圆点看具体数值</small></h4>

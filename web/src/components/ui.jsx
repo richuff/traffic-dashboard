@@ -119,14 +119,20 @@ export function ErrorBox({ message, onRetry }) {
 }
 
 /** 全站唯一表格：保留 richuff-ui .rui-table 样式，纯 React 渲染。 */
-export function DataTable({ columns, rows, compact = false, limitNote = "", rowClick, empty = null }) {
+export function DataTable({ columns, rows, compact = false, limitNote = "", rowClick, empty = null, selectable = false, selected, onSelect }) {
   if (!rows || !rows.length) return empty;
+  const hasSel = Boolean(selectable && onSelect);
   return (
     <>
       <div className="table-scroll">
         <table className={"rui-table" + (compact ? " is-compact" : "")}>
           <thead>
             <tr>
+              {hasSel ? <th style={{ width: "32px" }}><input type="checkbox" aria-label="全选" checked={rows.length > 0 && rows.every((r) => selected?.has(r.id))} onChange={(e) => {
+                const next = new Set(selected || []);
+                for (const r of rows) { if (e.target.checked) next.add(r.id); else next.delete(r.id); }
+                onSelect(next);
+              }} /></th> : null}
               {columns.map((col, i) => (
                 <th
                   key={i}
@@ -153,6 +159,11 @@ export function DataTable({ columns, rows, compact = false, limitNote = "", rowC
                   onClick={click ? click.onClick : undefined}
                   onKeyDown={onKey}
                 >
+                  {hasSel ? <td onClick={(e) => e.stopPropagation()}><input type="checkbox" aria-label="选择此行" checked={selected?.has(row.id)} onChange={() => {
+                    const next = new Set(selected || []);
+                    if (next.has(row.id)) next.delete(row.id); else next.add(row.id);
+                    onSelect(next);
+                  }} /></td> : null}
                   {columns.map((col, ci) => (
                     <td
                       key={ci}
@@ -243,6 +254,27 @@ export function Timeline({ items }) {
           </div>
         </div>
       ))}
+    </div>
+  );
+}
+
+export function Modal({ open, title, onClose, children, width = "520px" }) {
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e) => { if (e.key === "Escape") onClose?.(); };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [open, onClose]);
+  if (!open) return null;
+  return (
+    <div className="rui-modal-backdrop" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose?.(); }}>
+      <div className="rui-modal" role="dialog" aria-modal="true" style={{ maxWidth: width }}>
+        <div className="rui-modal__header">
+          <h3 className="rui-modal__title">{title}</h3>
+          <button type="button" className="rui-btn rui-btn--ghost rui-btn--sm" style={{ padding: "5px" }} onClick={onClose}><Icon name="x" size={15} /></button>
+        </div>
+        <div className="rui-modal__body">{children}</div>
+      </div>
     </div>
   );
 }

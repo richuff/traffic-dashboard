@@ -13,12 +13,18 @@ import {
   splitNodeLabel,
 } from "../format.js";
 import {
-  delayGroupApi,
+  clearCheckinCookieApi,
+  delayBatchApi,
   delayNodeApi,
   fetchBudgetApi,
+  fetchCheckinApi,
   fetchClashApi,
   fetchClashFileApi,
+  markCheckinDoneApi,
+  probeCheckinApi,
+  runCheckinApi,
   saveBudgetApi,
+  saveCheckinCookieApi,
   saveRuleApi,
   saveSubscriptionApi,
   selectProxyApi,
@@ -388,7 +394,7 @@ function FileViewer({ meta, fileKey, fileData, loading, error, reloadKey, onPick
             <>
               <div className="clash-file-head-meta">
                 <b>{fileData.label}</b>
-                <span className="dim">{fileData.path} · {fileData.lines} 行 · 已脱敏</span>
+                <span className="dim">{fileData.path} · {fileData.lineCount} 行 · 已脱敏</span>
               </div>
               <div className="clash-file-head-tools">
                 <button
@@ -651,6 +657,7 @@ function BudgetDrawer({ initial, onClose, onSaved }) {
   const [day, setDay] = useState(initial.day ? String(Math.round((initial.day / GB) * 100) / 100) : "");
   const [month, setMonth] = useState(initial.month ? String(Math.round((initial.month / GB) * 100) / 100) : "");
   const [warn, setWarn] = useState(String(initial.warn || 80));
+  const [limits, setLimits] = useState(() => (initial.limits || []).map((x) => ({ ...x, gb: String(Math.round((x.limit / GB) * 100) / 100) })));
   const [saving, setSaving] = useState(false);
 
   const save = async () => {
@@ -659,7 +666,13 @@ function BudgetDrawer({ initial, onClose, onSaved }) {
     const w = Math.min(100, Math.max(1, Number(warn) || 80));
     setSaving(true);
     try {
-      const r = (await saveBudgetApi({ day: Math.round(d * GB), month: Math.round(m * GB), warn: w })).data;
+      const payload = {
+        day: Math.round(d * GB), month: Math.round(m * GB), warn: w,
+        limits: limits.filter((x) => x.key && Number(x.gb) > 0).map((x) => ({
+          type: x.type, key: x.key.trim(), limit: Math.round(Number(x.gb) * GB),
+        })),
+      };
+      const r = (await saveBudgetApi(payload)).data;
       if (r && r.status) onSaved(r.status);
       toast.success("预算已保存");
       onClose();
@@ -692,6 +705,22 @@ function BudgetDrawer({ initial, onClose, onSaved }) {
           <em>%</em>
         </div>
       </label>
+      <div className="budget-limits">
+        <div className="budget-limits__head"><span>按进程 / 域名限额（每日）</span>
+          <Button label="添加一条" variant="ghost" size="sm" onClick={() => setLimits((ls) => [...ls, { type: "proc", key: "", gb: "" }])} />
+        </div>
+        {limits.map((x, i) => (
+          <div className="budget-limit-row" key={i}>
+            <Select options={[{ value: "proc", label: "进程" }, { value: "host", label: "域名" }]} value={x.type}
+              onChange={(v) => setLimits((ls) => ls.map((y, j) => (j === i ? { ...y, type: v } : y)))} />
+            <input type="text" className="clash-search" placeholder={x.type === "host" ? "example.com" : "进程名"}
+              value={x.key} onChange={(e) => setLimits((ls) => ls.map((y, j) => (j === i ? { ...y, key: e.target.value } : y)))} />
+            <div className="budget-input"><input type="number" className="clash-search" placeholder="GB" value={x.gb}
+              onChange={(e) => setLimits((ls) => ls.map((y, j) => (j === i ? { ...y, gb: e.target.value } : y)))} /><em>GB</em></div>
+            <button type="button" className="rui-btn rui-btn--ghost rui-btn--sm" onClick={() => setLimits((ls) => ls.filter((_, j) => j !== i))}>×</button>
+          </div>
+        ))}
+      </div>
       <p className="cover-note">填 0 表示不限制；用量达到告警阈值后进度条会变为警示色。</p>
       <div className="rule-form__actions">
         <Button label={saving ? "保存中…" : "保存预算"} disabled={saving} onClick={save} />
@@ -804,6 +833,112 @@ function SubscriptionDrawer({ initial, onClose, onSaved }) {
   );
 }
 
+function CheckinDrawer({ state, onClose, onChanged }) {
+  const [cookie, setCookie] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [running, setRunning] = useState(false);
+  const [msg, setMsg] = useState("");
+
+  const saveCookie = async () => {
+    const c = cookie.trim();
+    if (!c) { toast.warning("请粘贴 Cookie"); return; }
+    setSaving(true); setMsg("");
+    try {
+      const r = await saveCheckinCookieApi(c);
+      const d = r.data || {};
+      if (d.authed) {
+        toast.success("Cookie 已保存，登录校验通过");
+        onChanged(); onClose();
+      } else {
+        const hint = d.hint || d.warning || "未通过登录校验，请确认复制的是完整 Cookie（需包含 PHPSESSID）";
+        setMsg(hint);
+        toast.error("已保存，但未登录成功：" + hint);
+        onChanged();
+      }
+    } catch (e) {
+      if (!isAbortError(e)) toast.error("保存失败：" + e.message);
+    } finally { setSaving(false); }
+  };
+
+  const clearCookie = async () => {
+    if (!window.confirm("确定清除已保存的 Cookie？清除后将无法自动签到。")) return;
+    setSaving(true);
+    try {
+      await clearCheckinCookieApi();
+      toast.success("已清除 Cookie");
+      onChanged(); onClose();
+    } catch (e) {
+      if (!isAbortError(e)) toast.error("清除失败：" + e.message);
+    } finally { setSaving(false); }
+  };
+
+  const runNow = async () => {
+    setRunning(true); setMsg("");
+    try {
+      const r = await runCheckinApi();
+      const d = r.data || {};
+      const text = d.msg || d.error || (d.skipped ? "今日已签到" : "签到完成");
+      setMsg(text);
+      if (d.ok) toast.success(text); else toast.error(text);
+      onChanged();
+    } catch (e) {
+      if (!isAbortError(e)) { setMsg(e.message); toast.error("签到失败：" + e.message); }
+    } finally { setRunning(false); }
+  };
+
+  const markDone = async () => {
+    setSaving(true); setMsg("");
+    try {
+      await markCheckinDoneApi();
+      toast.success("已标记今日签到完成，自动签到将跳过");
+      onChanged();
+    } catch (e) {
+      if (!isAbortError(e)) toast.error("标记失败：" + e.message);
+    } finally { setSaving(false); }
+  };
+
+  const doProbe = async () => {
+    setSaving(true); setMsg("");
+    try {
+      const r = await probeCheckinApi();
+      const d = r.data || {};
+      const text = d.authed ? "登录校验通过（" + (d.domain || "已登录") + "）" : "未登录：" + (d.hint || "未知原因");
+      setMsg(text);
+      if (d.authed) toast.success(text); else toast.error(text);
+      onChanged();
+    } catch (e) {
+      if (!isAbortError(e)) { setMsg(e.message); toast.error("校验失败：" + e.message); }
+    } finally { setSaving(false); }
+  };
+
+  const last = state && state.last;
+  const probeInfo = state && state.cookieProbe;
+  return (
+    <div className="rule-form">
+      <p className="cover-note">当前状态：{state && state.configured ? "已导入 Cookie（" + (state.cookieMasked || "") + "）" : "未导入 Cookie"} · 上次签到：{state && state.lastAt ? fmtDate(state.lastAt) : "暂无记录"}</p>
+      {probeInfo && (
+        <p className={"cover-note " + (probeInfo.authed ? "" : "is-err")}>
+          登录校验：{probeInfo.authed ? "通过" : "未通过"}（{fmtDate(probeInfo.at)}）{probeInfo.hint ? " · " + probeInfo.hint : ""}
+        </p>
+      )}
+      {last && <p className={"cover-note " + (last.ok ? "" : "is-err")}>最近结果：{last.msg || "—"}</p>}
+      <label className="rule-field">
+        <span>iKuuu 登录 Cookie（浏览器登录后从开发者工具复制整行）</span>
+        <textarea className="clash-search" rows="4" value={cookie} placeholder="uid=xxx; email=xxx; key=xxx; ip=xxx; PHPSESSID=xxx（必须有 PHPSESSID）" onChange={(e) => setCookie(e.target.value)} />
+      </label>
+      <p className="cover-note">Cookie 仅保存在本机 checkin.json，不会上传；每次打开「流量余额」时自动签到一次（当天已签会跳过）。保存时会立即做一次登录校验，缺 PHPSESSID 会直接提示。</p>
+      {msg && <p className="cover-note">{msg}</p>}
+      <div className="rule-form__actions">
+        <Button label={saving ? "处理中…" : "保存并校验"} disabled={saving} onClick={saveCookie} />
+        <Button label="重新校验登录" variant="ghost" disabled={saving || !(state && state.configured)} onClick={doProbe} />
+        <Button label={running ? "签到中…" : "立即签到"} variant="ghost" disabled={running || !(state && state.configured)} onClick={runNow} />
+        <Button label="我已在网站签到" variant="ghost" disabled={saving} onClick={markDone} />
+        {state && state.configured && <Button label="清除 Cookie" variant="ghost" disabled={saving} onClick={clearCookie} />}
+      </div>
+    </div>
+  );
+}
+
 /* ── 页面 ─────────────────────────────────────────────────── */
 
 export default function ClashPage({ active, store }) {
@@ -828,6 +963,9 @@ export default function ClashPage({ active, store }) {
   const [addRuleOpen, setAddRuleOpen] = useState(false);
   const [subOpen, setSubOpen] = useState(false);
   const [budgetStatus, setBudgetStatus] = useState(null);
+  const [checkin, setCheckin] = useState(null);
+  const [checkinOpen, setCheckinOpen] = useState(false);
+  const [checkinBusy, setCheckinBusy] = useState(false);
 
   const [fileKey, setFileKey] = useState("");
   const [fileData, setFileData] = useState(null);
@@ -836,6 +974,21 @@ export default function ClashPage({ active, store }) {
   const [fileReload, setFileReload] = useState(0);
 
   const reload = useCallback(() => setRefreshTick((t) => t + 1), []);
+
+  /* 测速候选：合并代理组成员并去重；组名本身不是真实节点，一并排除 */
+  const collectNodes = useCallback((onlyGroup) => {
+    const groups = (cache.proxies && cache.proxies.groups) || (cache.status && cache.status.groups) || [];
+    const groupNames = new Set(groups.map((g) => g.name));
+    const picked = onlyGroup ? groups.filter((g) => g.name === onlyGroup) : groups;
+    const names = new Set();
+    for (const g of picked) {
+      for (const n of (g.all || [])) {
+        if (!n || n === "DIRECT" || n === "REJECT" || groupNames.has(n)) continue;
+        names.add(n);
+      }
+    }
+    return [...names];
+  }, [cache.proxies, cache.status]);
 
   /* 拉取当前视图数据 */
   useEffect(() => {
@@ -856,13 +1009,16 @@ export default function ClashPage({ active, store }) {
       });
   }, [active, view, refreshTick]);
 
-  /* 流量余额视图：读取预算状态 */
+  /* 流量余额视图：读取预算状态；进入视图时自动执行 iKuuu 签到（当天已签则后端跳过） */
   useEffect(() => {
     if (!active || view !== "quota") return;
     let stop = false;
     fetchBudgetApi()
       .then((r) => { if (!stop && r.data && r.data.status) setBudgetStatus(r.data.status); })
       .catch(() => { /* 预算读取失败不阻断页面 */ });
+    fetchCheckinApi(true)
+      .then((r) => { if (!stop && r.data) setCheckin(r.data); })
+      .catch(() => { /* 签到失败不阻断页面 */ });
     return () => { stop = true; };
   }, [active, view, refreshTick]);
 
@@ -885,7 +1041,8 @@ export default function ClashPage({ active, store }) {
       .then((res) => {
         if (stop || res.skipped || res.aborted) return;
         const content = String((res.data && res.data.content) || "");
-        setFileData({ ...res.data, lines: content.split(/\r?\n/) });
+        const lines = content.split(/\r?\n/);
+        setFileData({ ...res.data, lines, lineCount: Number(res.data && res.data.lines) || lines.length });
         setFileLoading(false);
       })
       .catch((e) => {
@@ -919,8 +1076,10 @@ export default function ClashPage({ active, store }) {
 
   const speedGroup = (group) => runBusy("group:" + group, "测速中…", async () => {
     try {
-      const r = (await delayGroupApi(group)).data;
-      if (!r) { toast.warning("未获取到代理组数据"); return; }
+      const names = collectNodes(group);
+      if (!names.length) { toast.warning(`「${group}」没有可测速的节点`); return; }
+      const r = (await delayBatchApi(names, 3000, "delay-batch:g:" + group)).data;
+      if (!r) { toast.warning("未获取到测速结果"); return; }
       const fastest = r.fastest ? `，最快 ${r.fastest.name} ${r.fastest.delay} ms` : "";
       if (r.alive) toast.success(`${group}：${r.alive}/${r.total} 可用${fastest}`);
       else toast.warning(`${group}：${r.total} 个节点全部超时`);
@@ -930,24 +1089,32 @@ export default function ClashPage({ active, store }) {
     }
   });
 
-  const speedAll = () => runBusy("__all__", "测速中…", async () => {
-    const groups = (cache.proxies && cache.proxies.groups) || (cache.status && cache.status.groups) || [];
-    if (!groups.length) { toast.warning("暂无代理组数据，请先刷新"); return; }
-    let alive = 0;
-    let total = 0;
-    for (let i = 0; i < groups.length; i++) {
-      setBusy((b) => ({ ...b, __all__: `测速中 ${i + 1}/${groups.length}` }));
-      try {
-        const r = (await delayGroupApi(groups[i].name)).data;
-        if (r) { alive += r.alive || 0; total += r.total || 0; }
-      } catch (e) {
-        if (!isAbortError(e)) console.warn("测速失败", groups[i].name, e.message);
+  const speedAll = () => {
+    const names = collectNodes();
+    if (!names.length) { toast.warning("暂无代理组数据，请先刷新"); return; }
+    runBusy("__all__", `测速中 ${names.length} 个…`, async () => {
+      const CHUNK = 1000; // 服务端单次上限
+      let alive = 0;
+      let total = 0;
+      const started = Date.now();
+      for (let i = 0; i < names.length; i += CHUNK) {
+        const part = names.slice(i, i + CHUNK);
+        if (names.length > CHUNK) {
+          setBusy((b) => ({ ...b, __all__: `测速中 ${i + 1}-${Math.min(i + CHUNK, names.length)}/${names.length}` }));
+        }
+        try {
+          const r = (await delayBatchApi(part, 3000, "delay-batch:all")).data;
+          if (r) { alive += r.alive || 0; total += r.total || 0; }
+        } catch (e) {
+          if (!isAbortError(e)) console.warn("测速失败", e.message);
+        }
       }
-    }
-    reload();
-    if (total) toast.success(`全部测速完成：${alive}/${total} 个节点可用`);
-    else toast.warning("全部测速完成，但没有可用节点");
-  });
+      reload();
+      const secs = Math.round((Date.now() - started) / 100) / 10;
+      if (total) toast.success(`全部测速完成：${alive}/${total} 个节点可用（${secs}s）`);
+      else toast.warning("全部测速完成，但没有可用节点");
+    });
+  };
 
   const switchNode = (group, name, isCurrent) => {
     if (isCurrent) { toast.info(`${group} 当前已在使用「${name}」`); return; }
@@ -1176,7 +1343,7 @@ export default function ClashPage({ active, store }) {
                       : `${proxies.nodeCount} 节点 / ${proxies.groupCount} 组`}
                   </span>
                   <span className="clash-toolbar-actions">
-                    <button type="button" className="kill-btn kill-btn--speed" title="对当前全部代理组逐一测速（8 并发）" disabled={Boolean(busy.__all__)} onClick={speedAll}>
+                    <button type="button" className="kill-btn kill-btn--speed" title="对当前全部代理组去重后批量测速（内核侧 16 并发）" disabled={Boolean(busy.__all__)} onClick={speedAll}>
                       {busy.__all__ || "全部测速"}
                     </button>
                   </span>
@@ -1381,6 +1548,34 @@ export default function ClashPage({ active, store }) {
                   <p className="panel-desc">从服务商拉取剩余流量（支持 subscription-userinfo 响应头与 JSON 接口），地址仅保存在本机。</p>
                   <div><QuotaRemote remote={quota.remote} /></div>
                 </section>
+
+                <section className="stats-block">
+                  <div className="stats-block-head">
+                    <h4 className="stats-block-title">每日签到 <small>iKuuu · 打开流量余额页自动签到</small></h4>
+                    <Button label={checkin && checkin.configured ? "签到设置" : "设置签到"} variant="ghost" size="sm" onClick={() => setCheckinOpen(true)} />
+                  </div>
+                  <p className="cover-note">
+                    状态：{checkin && checkin.configured ? "已导入 Cookie" : "未导入 Cookie"}
+                    {checkin && checkin.lastAt ? " · 上次 " + fmtDate(checkin.lastAt) : ""}
+                  </p>
+                  {checkin && checkin.result && (
+                    <p className="cover-note">{checkin.result.skipped ? "今日已签到，跳过" : checkin.result.ok ? (checkin.result.msg || "签到成功") : "签到失败：" + (checkin.result.error || checkin.result.msg || "未知原因")}</p>
+                  )}
+                  <div className="rule-form__actions">
+                    <Button label="立即签到" variant="ghost" size="sm" disabled={!checkin || !checkin.configured || checkinBusy} onClick={async () => {
+                      setCheckinBusy(true);
+                      try {
+                        const r = await runCheckinApi();
+                        const d = r.data || {};
+                        const text = d.msg || d.error || "签到完成";
+                        if (d.ok) toast.success(text); else toast.error(text);
+                        setCheckin((prev) => ({ ...(prev || {}), result: d, lastAt: d.at || (prev && prev.lastAt), last: d.ok ? { ok: true, msg: d.msg } : (prev && prev.last) }));
+                      } catch (e) {
+                        if (!isAbortError(e)) toast.error("签到失败：" + e.message);
+                      } finally { setCheckinBusy(false); }
+                    }} />
+                  </div>
+                </section>
               </>
             ) : !showLoading && !showError ? <Empty description="暂无余额数据" icon="inbox" /> : null}
           </div>
@@ -1424,6 +1619,16 @@ export default function ClashPage({ active, store }) {
             initial={quotaSub}
             onClose={() => setSubOpen(false)}
             onSaved={reload}
+          />
+        ) : null}
+      </Drawer>
+
+      <Drawer open={checkinOpen} title="iKuuu 每日签到设置" onClose={() => setCheckinOpen(false)}>
+        {checkinOpen ? (
+          <CheckinDrawer
+            state={checkin}
+            onClose={() => setCheckinOpen(false)}
+            onChanged={() => fetchCheckinApi(false).then((r) => { if (r.data) setCheckin(r.data); }).catch(() => {})}
           />
         ) : null}
       </Drawer>

@@ -8,6 +8,7 @@ import StatsPage from "./pages/StatsPage.jsx";
 import RecordsPage from "./pages/RecordsPage.jsx";
 import ClashPage from "./pages/ClashPage.jsx";
 import CapturePage from "./pages/CapturePage.jsx";
+import ManagePage from "./pages/ManagePage.jsx";
 import InspectDrawer from "./components/InspectDrawer.jsx";
 import { useTrafficStore, TABS } from "./store.js";
 
@@ -41,7 +42,7 @@ export default function App() {
         }
       }
 
-      const idx = ["1", "2", "3", "4", "5", "6", "7"].indexOf(e.key);
+      const idx = ["1", "2", "3", "4", "5", "6", "7", "8", "9"].indexOf(e.key);
       if (idx >= 0) {
         s.navigate(TABS[idx], { updateHash: true });
         return;
@@ -71,6 +72,7 @@ export default function App() {
           <StatsPage active={tab === "stats"} store={store} />
           <ClashPage active={tab === "clash"} store={store} />
           <CapturePage active={tab === "capture"} store={store} />
+          <ManagePage active={tab === "manage"} store={store} />
           <RecordsPage active={tab === "records"} store={store} onInspect={(proc, host, day) => setInspect({ proc, host, day })} />
         </main>
         <Rail data={data} theme={theme} offline={offline} />

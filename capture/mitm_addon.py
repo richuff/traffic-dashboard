@@ -1,11 +1,13 @@
 # mitmproxy addon：把解密后的 HTTP 请求/响应摘要与正文回传给流量转发台。
 # 由服务端在启动抓包时通过环境变量 TL_FLOW_ENDPOINT / TL_BODY_ENDPOINT / TL_CAPTURE_TOKEN 配置。
 # 摘要正文最多 8 KB；超过 8 KB 且不超过 2 MB 的正文会单独上传，供下载完整内容。
+# 支持：HTTP(S) 请求/响应、WebSocket 帧（逐条）、SSE 流式响应、按 charset 解码文本。
 
 import base64
 import ctypes
 import json
 import os
+import re
 import socket
 import threading
 import urllib.parse
@@ -19,6 +21,7 @@ BODY_TARGET = os.environ.get("TL_BODY_ENDPOINT", "")
 TOKEN = os.environ.get("TL_CAPTURE_TOKEN", "")
 MAX_PREVIEW = 8192
 MAX_FULL = 2 * 1024 * 1024
+MAX_WS_MESSAGES = 1000  # 每条 WebSocket 连接最多记录的消息数，防止刷屏
 
 # ── Windows 进程归因（按客户端本地端口反查 PID / 进程路径） ──
 
@@ -132,6 +135,21 @@ def _decoded(message):
     return message.raw_content or b""
 
 
+_CHARSET_RE = re.compile(r'charset\s*=\s*["\']?([\w-]+)', re.I)
+
+
+def _decode_text(content, content_type):
+    """按 Content-Type 里的 charset 解码，GBK/GB2312/GB18030 等中文页面不再乱码。"""
+    m = _CHARSET_RE.search(content_type or "")
+    charset = (m.group(1) if m else "utf-8").lower()
+    if charset in ("utf-8", "utf8"):
+        return content.decode("utf-8", "replace")
+    try:
+        return content.decode(charset, "replace")
+    except LookupError:
+        return content.decode("utf-8", "replace")
+
+
 def _preview(content, content_type):
     if not content:
         return {"text": "", "encoding": "text", "truncated": False}
@@ -146,12 +164,10 @@ def _preview(content, content_type):
         or "javascript" in ctype
         or "x-www-form-urlencoded" in ctype
         or "graphql" in ctype
+        or "event-stream" in ctype
     )
     if textual:
-        try:
-            return {"text": data.decode("utf-8", "replace"), "encoding": "text", "truncated": truncated}
-        except Exception:
-            pass
+        return {"text": _decode_text(data, content_type), "encoding": "text", "truncated": truncated}
     return {"text": base64.b64encode(data).decode("ascii"), "encoding": "base64", "truncated": truncated}
 
 
@@ -183,17 +199,20 @@ def _post(payload):
 
 
 def _handle(flow, payload):
-    if flow.request:
+    if flow is not None and flow.request:
         _post_body(payload["id"], "req", payload.pop("_reqFull", b""))
-    if flow.response:
+    if flow is not None and flow.response:
         _post_body(payload["id"], "resp", payload.pop("_respFull", b""))
     _post(payload)
 
 
+def _is_self(req):
+    return req.pretty_host in ("127.0.0.1", "localhost") and req.path.startswith("/api/capture")
+
+
 def response(flow: http.HTTPFlow) -> None:
     req = flow.request
-    # 跳过本服务自己的回传请求，避免自抓自
-    if req.pretty_host in ("127.0.0.1", "localhost") and req.path.startswith("/api/capture"):
+    if _is_self(req):
         return
 
     resp = flow.response
@@ -202,11 +221,12 @@ def response(flow: http.HTTPFlow) -> None:
     req_decoded = _decoded(req)
     resp_decoded = _decoded(resp)
     peer = flow.client_conn.peername
+    is_sse = "text/event-stream" in resp_type.lower()
 
     payload = {
         "id": flow.id,
         "ts": int((req.timestamp_start or 0) * 1000),
-        "method": req.method,
+        "method": "SSE" if is_sse else req.method,
         "scheme": req.scheme,
         "host": req.pretty_host,
         "port": req.port,
@@ -226,10 +246,67 @@ def response(flow: http.HTTPFlow) -> None:
         "respBodyFull": bool(MAX_PREVIEW < len(resp_decoded) <= MAX_FULL),
         "_reqFull": req_decoded if MAX_PREVIEW < len(req_decoded) <= MAX_FULL else b"",
         "_respFull": resp_decoded if MAX_PREVIEW < len(resp_decoded) <= MAX_FULL else b"",
+        "wsKind": "SSE" if is_sse else "",
+        "wsDirection": "",
+        "wsOpcode": 0,
     }
     payload["proc"] = flow.metadata.get("tl_proc", "")
     payload["procPath"] = flow.metadata.get("tl_proc_path", "")
     if not payload["proc"]:
         _attach_process(payload, flow)
-    # 异步处理，不阻塞 mitmproxy 的转发
     threading.Thread(target=_handle, args=(flow, payload), daemon=True).start()
+
+
+def websocket_message(flow: http.HTTPFlow) -> None:
+    """每条 WebSocket 帧作为一条独立记录入库，可以在列表里按 WS 方法筛选。"""
+    if not flow.websocket or not flow.websocket.messages:
+        return
+    req = flow.request
+    if _is_self(req):
+        return
+    msg = flow.websocket.messages[-1]
+    n = flow.metadata.get("tl_ws_seq", 0) + 1
+    flow.metadata["tl_ws_seq"] = n
+    if n > MAX_WS_MESSAGES:
+        return
+    try:
+        is_text = bool(msg.is_text)
+        raw = msg.content or b""
+        text = msg.text if is_text else base64.b64encode(raw).decode("ascii")
+    except Exception:
+        is_text, raw, text = False, b"", ""
+    truncated = len(text) > MAX_PREVIEW
+    peer = flow.client_conn.peername
+    scheme = "wss" if req.scheme == "https" else "ws"
+    payload = {
+        "id": "%s-ws-%d" % (flow.id, n),
+        "ts": int((msg.timestamp or 0) * 1000),
+        "method": "WS",
+        "scheme": scheme,
+        "host": req.pretty_host,
+        "port": req.port,
+        "path": req.path,
+        "url": "%s://%s%s" % (scheme, req.pretty_host, req.path),
+        "status": 101,
+        "contentType": "text/plain; charset=utf-8" if is_text else "application/octet-stream",
+        "reqSize": 0,
+        "respSize": len(raw),
+        "duration": 0,
+        "client": "%s:%s" % peer if peer else "",
+        "reqHeaders": dict(req.headers),
+        "respHeaders": {},
+        "reqBody": {"text": "", "encoding": "text", "truncated": False},
+        "respBody": {"text": text[:MAX_PREVIEW], "encoding": "text" if is_text else "base64", "truncated": truncated},
+        "reqBodyFull": False,
+        "respBodyFull": False,
+        "_reqFull": b"",
+        "_respFull": b"",
+        "wsKind": "WS",
+        "wsDirection": "send" if msg.from_client else "recv",
+        "wsOpcode": int(getattr(getattr(msg, "type", None), "value", 0) or 0),
+        "proc": flow.metadata.get("tl_proc", ""),
+        "procPath": flow.metadata.get("tl_proc_path", ""),
+    }
+    if not payload["proc"]:
+        _attach_process(payload, flow)
+    threading.Thread(target=_handle, args=(None, payload), daemon=True).start()
