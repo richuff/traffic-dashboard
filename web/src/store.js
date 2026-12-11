@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { startTransition, useCallback, useEffect, useRef, useState } from "react";
 import {
   fetchRecordsApi,
   fetchSnapshotApi,
@@ -62,6 +62,38 @@ function initialTheme() {
   return "light";
 }
 
+function snapshotFingerprint(d) {
+  if (!d) return "";
+  const s = d.status || {};
+  const k = d.kpi || {};
+  const f = d.filtered || {};
+  const ev = d.events && d.events[0] ? d.events[0].ts : 0;
+  const tl = d.timeline && d.timeline.length ? d.timeline[d.timeline.length - 1] : null;
+  return [
+    d.day || "", d.today || "", s.pollCount || 0, s.online ? 1 : 0, s.node || "", s.error || "",
+    k.up || 0, k.down || 0, k.active || 0, k.downRate || 0, k.upRate || 0, k.hits || 0, k.gapTotal || 0,
+    f.rows || 0, f.down || 0, f.up || 0,
+    (d.active || []).length, ev, (d.timeline || []).length, tl ? `${tl.minute}:${tl.down}` : "",
+  ].join("|");
+}
+
+function recordsFingerprint(rows) {
+  if (!rows || !rows.length) return "0";
+  const a = rows[0];
+  const z = rows[rows.length - 1];
+  let sum = 0;
+  for (let i = 0; i < rows.length; i++) sum += (rows[i].up || 0) + (rows[i].down || 0);
+  return `${rows.length}|${sum}|${a.day}:${a.proc}:${a.host}:${a.hits}|${z.day}:${z.proc}:${z.host}:${z.hits}`;
+}
+
+function statsFingerprint(d) {
+  if (!d) return "";
+  const t = d.totals || {};
+  const h0 = d.hosts && d.hosts[0] ? `${d.hosts[0].host}:${d.hosts[0].down}` : "";
+  const p0 = d.procs && d.procs[0] ? `${d.procs[0].proc}:${d.procs[0].down}` : "";
+  return `${d.scope}|${d.day}|${d.range}|${t.total}|${t.up}|${t.down}|${t.days}|${h0}|${p0}`;
+}
+
 const initial = parseHash();
 
 export function useTrafficStore() {
@@ -86,15 +118,26 @@ export function useTrafficStore() {
 
   const ref = useRef({});
   ref.current = { tab, q, exit, rule, day, filter, clashView, statsRange };
+  const sigRef = useRef({ snap: "", records: "", stats: "" });
 
   const syncUrl = useCallback(() => syncHash(ref.current), []);
 
   const applyTheme = useCallback((next, persist = false) => {
     const val = next === "dark" ? "dark" : "light";
-    setThemeState(val);
-    document.documentElement.dataset.theme = val;
-    if (persist) {
-      try { localStorage.setItem(THEME_KEY, val); } catch { /* ignore */ }
+    const commit = () => {
+      document.documentElement.classList.add("is-theme-snap");
+      document.documentElement.dataset.theme = val;
+      setThemeState(val);
+      if (persist) {
+        try { localStorage.setItem(THEME_KEY, val); } catch { /* ignore */ }
+      }
+      requestAnimationFrame(() => document.documentElement.classList.remove("is-theme-snap"));
+    };
+    const reduceMotion = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (persist && !reduceMotion && typeof document.startViewTransition === "function" && document.documentElement.dataset.theme !== val) {
+      document.startViewTransition(commit);
+    } else {
+      commit();
     }
   }, []);
 
@@ -109,7 +152,11 @@ export function useTrafficStore() {
         ref.current.day = "";
         setDay("");
       }
-      setData(d);
+      const fp = snapshotFingerprint(d);
+      if (fp !== sigRef.current.snap) {
+        sigRef.current.snap = fp;
+        setData(d);
+      }
       setOffline(false);
     } catch (e) {
       if (isAbortError(e)) return;
@@ -122,7 +169,12 @@ export function useTrafficStore() {
     try {
       const res = await fetchRecordsApi(buildQuery(ref.current), { priority });
       if (res.skipped || res.aborted) { setRecordsStatus((s) => ({ ...s, loading: false })); return; }
-      setRecords((res.data && res.data.rows) || []);
+      const rows = (res.data && res.data.rows) || [];
+      const fp = recordsFingerprint(rows);
+      if (fp !== sigRef.current.records) {
+        sigRef.current.records = fp;
+        setRecords(rows);
+      }
       setRecordsStatus({ loading: false, error: "" });
     } catch (e) {
       if (isAbortError(e)) { setRecordsStatus((s) => ({ ...s, loading: false })); return; }
@@ -135,7 +187,11 @@ export function useTrafficStore() {
     try {
       const res = await fetchStatsApi(buildQuery(ref.current), ref.current.statsRange, { priority });
       if (res.skipped || res.aborted) { setStatsStatus((s) => ({ ...s, loading: false })); return; }
-      setStats(res.data);
+      const fp = statsFingerprint(res.data);
+      if (fp !== sigRef.current.stats) {
+        sigRef.current.stats = fp;
+        setStats(res.data);
+      }
       setStatsStatus({ loading: false, error: "" });
     } catch (e) {
       if (isAbortError(e)) { setStatsStatus((s) => ({ ...s, loading: false })); return; }
@@ -153,7 +209,7 @@ export function useTrafficStore() {
   const navigate = useCallback((nextTab, { updateHash = true, skipFetch = false } = {}) => {
     const name = TABS.includes(nextTab) ? nextTab : "chain";
     ref.current.tab = name;
-    setTabState(name);
+    startTransition(() => setTabState(name));
     if (updateHash) {
       ref.current = { ...ref.current, tab: name };
       syncHash(ref.current);
@@ -165,11 +221,13 @@ export function useTrafficStore() {
 
   const setFilters = useCallback((patch, { refreshNow = true } = {}) => {
     Object.assign(ref.current, patch);
-    if ("q" in patch) setQ(patch.q);
-    if ("exit" in patch) setExit(patch.exit);
-    if ("rule" in patch) setRule(patch.rule);
-    if ("day" in patch) setDay(patch.day);
-    if ("filter" in patch) setFilter(patch.filter);
+    startTransition(() => {
+      if ("q" in patch) setQ(patch.q);
+      if ("exit" in patch) setExit(patch.exit);
+      if ("rule" in patch) setRule(patch.rule);
+      if ("day" in patch) setDay(patch.day);
+      if ("filter" in patch) setFilter(patch.filter);
+    });
     syncHash(ref.current);
     if (refreshNow) refresh({ priority: true });
   }, [refresh]);
@@ -204,19 +262,41 @@ export function useTrafficStore() {
     syncHash(ref.current);
   }, []);
 
-  /* ── 轮询：与原版 2 秒节拍一致 ── */
+  /* ── 智能轮询：后台标签彻底暂停计时器，切回前台立即刷新并恢复 2s 节拍 ── */
   const tickRef = useRef(0);
   useEffect(() => {
-    const timer = setInterval(() => {
-      if (document.visibilityState === "hidden") return;
+    let timer = 0;
+    const pollOnce = (immediate = false) => {
       tickRef.current++;
       const tick = tickRef.current;
-      fetchSnapshot(false);
+      fetchSnapshot(immediate);
       const t = ref.current.tab;
-      if (t === "records" && tick % 2 === 0) fetchRecords({ silent: true });
-      else if (t === "stats" && tick % 3 === 0) fetchStats({ silent: true });
-    }, 2000);
-    return () => clearInterval(timer);
+      if (t === "records" && (immediate || tick % 2 === 0)) fetchRecords({ priority: immediate, silent: true });
+      else if (t === "stats" && (immediate || tick % 3 === 0)) fetchStats({ priority: immediate, silent: true });
+    };
+    const startTimer = () => {
+      if (timer || document.visibilityState === "hidden") return;
+      timer = setInterval(() => pollOnce(false), 2000);
+    };
+    const stopTimer = () => {
+      if (!timer) return;
+      clearInterval(timer);
+      timer = 0;
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") {
+        stopTimer();
+      } else {
+        pollOnce(true);
+        startTimer();
+      }
+    };
+    startTimer();
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      stopTimer();
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
   }, [fetchSnapshot, fetchRecords, fetchStats]);
 
   /* ── 初始加载 & 浏览器前进后退 ── */

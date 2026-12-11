@@ -349,17 +349,48 @@ export function Timeline({ items }) {
   );
 }
 
+function useAnimatedPresence(open, exitMs = 180) {
+  const [mounted, setMounted] = useState(open);
+  const [closing, setClosing] = useState(false);
+
+  useEffect(() => {
+    if (open) {
+      setMounted(true);
+      setClosing(false);
+      return;
+    }
+    if (!mounted) return;
+    setClosing(true);
+    const t = setTimeout(() => {
+      setMounted(false);
+      setClosing(false);
+    }, exitMs);
+    return () => clearTimeout(t);
+  }, [open, mounted, exitMs]);
+
+  return { mounted, closing };
+}
+
 export function Modal({ open, title, onClose, children, width = "520px", className = "" }) {
+  const { mounted, closing } = useAnimatedPresence(open, 175);
   useEffect(() => {
     if (!open) return;
     const onKey = (e) => { if (e.key === "Escape") onClose?.(); };
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
   }, [open, onClose]);
-  if (!open) return null;
+  if (!mounted) return null;
   return (
-    <div className="rui-modal-backdrop" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose?.(); }}>
-      <div className={"rui-modal" + (className ? " " + className : "")} role="dialog" aria-modal="true" style={{ maxWidth: width }}>
+    <div
+      className={"rui-modal-backdrop" + (closing ? " is-closing" : "")}
+      onMouseDown={(e) => { if (e.target === e.currentTarget) onClose?.(); }}
+    >
+      <div
+        className={"rui-modal" + (className ? " " + className : "") + (closing ? " is-closing" : "")}
+        role="dialog"
+        aria-modal="true"
+        style={{ maxWidth: width }}
+      >
         <div className="rui-modal__header">
           <h3 className="rui-modal__title">{title}</h3>
           <button type="button" className="rui-btn rui-btn--ghost rui-btn--sm" style={{ padding: "5px" }} onClick={onClose}><Icon name="x" size={15} /></button>
@@ -371,6 +402,7 @@ export function Modal({ open, title, onClose, children, width = "520px", classNa
 }
 
 export function Drawer({ open, title, onClose, children, footer, className = "" }) {
+  const { mounted, closing } = useAnimatedPresence(open, 190);
   useEffect(() => {
     if (!open) return;
     const onKey = (e) => { if (e.key === "Escape") onClose?.(); };
@@ -378,13 +410,13 @@ export function Drawer({ open, title, onClose, children, footer, className = "" 
     return () => document.removeEventListener("keydown", onKey);
   }, [open, onClose]);
 
-  if (!open) return null;
+  if (!mounted) return null;
   return (
     <div
-      className="rui-drawer-backdrop rui-drawer-backdrop--right"
+      className={"rui-drawer-backdrop rui-drawer-backdrop--right" + (closing ? " is-closing" : "")}
       onMouseDown={(e) => { if (e.target === e.currentTarget) onClose?.(); }}
     >
-      <div className="rui-drawer" role="dialog" aria-modal="true">
+      <div className={"rui-drawer" + (closing ? " is-closing" : "")} role="dialog" aria-modal="true">
         <div className="rui-drawer__header">
           <h3 className="rui-drawer__title">{title}</h3>
           <button type="button" className="rui-btn rui-btn--ghost rui-btn--sm" style={{ padding: "5px" }} onClick={onClose}>

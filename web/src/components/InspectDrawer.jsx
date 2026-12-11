@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { Button, DataTable, Empty, ErrorBox, Modal, PanelSkeleton } from "./ui.jsx";
+import { Button, DataTable, Empty, ErrorBox, Icon, Modal, PanelSkeleton } from "./ui.jsx";
 import { BarChart, DonutChart, LineChart, RankList } from "./charts.jsx";
 import { fetchConnsApi, fetchInspectApi } from "../api.js";
 import { fmtBytes, fmtDate, fmtTime, isAbortError, isDirect, splitNodeLabel } from "../format.js";
@@ -28,14 +28,35 @@ function targetCell(r) {
   return <>{host}{sub}</>;
 }
 
-function Sec({ title, extra, children }) {
+function Sec({ title, extra, collapsible = false, defaultOpen = true, children }) {
+  const [open, setOpen] = useState(defaultOpen);
   return (
     <section className="inspect-sec">
-      <h4 className="stats-block-title">
-        {title}
-        {extra ? <span className="inspect-sec__extra">{extra}</span> : null}
-      </h4>
-      {children}
+      {collapsible ? (
+        <button
+          type="button"
+          className={"inspect-sec__toggle stats-block-title" + (open ? " is-open" : "")}
+          aria-expanded={open}
+          onClick={() => setOpen((v) => !v)}
+        >
+          <span className="inspect-sec__title-left">
+            <Icon name="chevron-down" size={14} className="inspect-sec__caret" />
+            <span>{title}</span>
+          </span>
+          <span className="inspect-sec__title-right">
+            {extra ? <span className="inspect-sec__extra">{extra}</span> : null}
+            <span className="inspect-sec__state">{open ? "收起" : "展开"}</span>
+          </span>
+        </button>
+      ) : (
+        <h4 className="stats-block-title">
+          {title}
+          {extra ? <span className="inspect-sec__extra">{extra}</span> : null}
+        </h4>
+      )}
+      {!collapsible || open ? (
+        <div className="inspect-sec__body">{children}</div>
+      ) : null}
     </section>
   );
 }
@@ -203,8 +224,8 @@ export default function InspectDrawer({ target, onClose }) {
                   <p className="panel-desc">仅对此刻仍存活的连接可见；Clash 只提供连接元数据（目标、端口、命中规则、收发字节），HTTPS 内容端到端加密，看不到报文正文。</p>
                 </Sec>
 
-                <Sec title="历史连接明细" extra={`${conns.history.length} 条 · 最近 7 天`}>
-                  <div className="table-wrap">
+                <Sec title="历史连接明细" extra={`${conns.history.length} 条 · 最近 7 天`} collapsible defaultOpen>
+                  <div className="table-wrap inspect-scroll inspect-scroll--table">
                     {!conns.history.length
                       ? <Empty description="最近 7 天没有该组合的连接明细（只记录传输过数据的连接）。" icon="wifi-off" />
                       : <DataTable compact columns={historyColumns} rows={conns.history.map((r, i) => ({ ...r, __key: i }))} />}
@@ -265,7 +286,7 @@ export default function InspectDrawer({ target, onClose }) {
                         }
                         if (rows.length && rows.length < 2) rows.push({ ...rows[0], label: rows[0].label });
                         return rows;
-                      })()} height={150} />
+                      })()} height={114} />
                     ) : <Empty description="这条组合最近 48 小时没有分钟级流量记录。" icon="activity" />}
                   </Sec>
 
@@ -283,9 +304,9 @@ export default function InspectDrawer({ target, onClose }) {
                   ) : null}
                 </div>
 
-                <Sec title="相关流量告警" extra={(data.alerts || []).length ? `${data.alerts.length} 条` : ""}>
+                <Sec title="相关流量告警" extra={(data.alerts || []).length ? `${data.alerts.length} 条` : ""} collapsible defaultOpen>
                   {(data.alerts || []).length ? (
-                    <div className="inspect-alerts">
+                    <div className="inspect-alerts inspect-scroll inspect-scroll--alerts">
                       {data.alerts.map((ev, i) => (
                         <div className="inspect-alert" key={i}>
                           <span className="inspect-alert__time mono">{fmtDate(ev.ts)} {fmtTime(ev.ts)}</span>

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { memo, useEffect, useMemo, useRef, useState } from "react";
 import { Badge, Button, Empty, Icon, Progress, Select, Timeline } from "./ui.jsx";
 import { Sparkline, sparkLabel } from "./charts.jsx";
 import { fmtBytes, fmtBytesParts, fmtTime, scopeDayLabel, splitNodeLabel } from "../format.js";
@@ -31,7 +31,7 @@ const NAV_GROUPS = [
   },
 ];
 
-export function Topbar({ theme, applyTheme, data, offline }) {
+export const Topbar = memo(function Topbar({ theme, applyTheme, data, offline }) {
   const s = (data && data.status) || {};
   const variant = offline || s.error ? "danger" : s.online ? "success" : "neutral";
   const dotStatus = offline || s.error ? "err" : s.online ? "live" : "warn";
@@ -70,9 +70,9 @@ export function Topbar({ theme, applyTheme, data, offline }) {
         </div>
       </header>
   );
-}
+});
 
-export function SideNav({ data, offline, tab, navigate }) {
+export const SideNav = memo(function SideNav({ data, offline, tab, navigate }) {
   const s = (data && data.status) || {};
   const clashBadge = !offline && !s.online;
   return (
@@ -115,9 +115,9 @@ export function SideNav({ data, offline, tab, navigate }) {
         </aside>
 
   );
-}
+});
 
-export function Ribbon({ data, offline }) {
+export const Ribbon = memo(function Ribbon({ data, offline }) {
   const k = (data && data.kpi) || {};
   const s = (data && data.status) || {};
   const scope = scopeDayLabel(data);
@@ -166,7 +166,7 @@ export function Ribbon({ data, offline }) {
       </div>
     </section>
   );
-}
+});
 
 export function FilterBar({ store }) {
   const { q, exit, rule, day, data, offline } = store;
@@ -283,7 +283,7 @@ function FilterNote({ data, q, exit, rule, hasFilter }) {
   );
 }
 
-export function Rail({ data, theme, offline }) {
+export const Rail = memo(function Rail({ data, theme, offline }) {
   const k = (data && data.kpi) || {};
   const s = (data && data.status) || {};
   const total = (k.up || 0) + (k.down || 0);
@@ -369,4 +369,4 @@ export function Rail({ data, theme, offline }) {
       </div>
     </aside>
   );
-}
+});

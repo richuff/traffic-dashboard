@@ -138,7 +138,7 @@ export function Sparkline({ points, theme = "light" }) {
   );
 }
 
-export function LineChart({ rows, unit = "", height = 150, theme = "light", active = true }) {
+export function LineChart({ rows, unit = "", height = 114, theme = "light", active = true }) {
   const data = (rows || []).map((r) => ({
     label: String(r.label),
     down: Number(r.down) || 0,
@@ -188,7 +188,7 @@ export function LineChart({ rows, unit = "", height = 150, theme = "light", acti
   return <div ref={ref} className="stats-chart stats-chart--line" id="stats-line" />;
 }
 
-export function BarChart({ rows, valueOf, labelOf, theme = "light", height = 128, active = true }) {
+export function BarChart({ rows, valueOf, labelOf, theme = "light", height = 102, active = true }) {
   const data = (rows || []).map((r) => ({ label: String(labelOf(r)), value: Number(valueOf(r)) || 0 }));
   const sig = `${theme}|${height}|${JSON.stringify(data)}`;
 
@@ -233,11 +233,11 @@ export function DonutChart({ rows, nameOf, valueOf, theme = "light", active = tr
       if (rest > 0) slices.push({ name: `其他 (${sorted.length - 6})`, val: rest });
     }
     const total = slices.reduce((s, r) => s + r.val, 0) || 1;
-    const w = Math.min(360, width);
+    const w = Math.min(240, width);
     return createPieChart({
       data: slices.map((s) => ({ name: s.name, value: s.val })),
       width: w,
-      height: 188,
+      height: 136,
       donut: true,
       showPercent: true,
       centerValue: fmtBytes(total),
@@ -246,7 +246,7 @@ export function DonutChart({ rows, nameOf, valueOf, theme = "light", active = tr
     });
   }, sig, active);
 
-  return <div ref={ref} />;
+  return <div ref={ref} className="stats-donut-host" />;
 }
 
 export function RankList({ rows, nameOf, valueOf, limit = 10 }) {

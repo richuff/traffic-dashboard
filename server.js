@@ -35,6 +35,8 @@ const db = new DatabaseSync(process.env.TL_DB_FILE ? path.resolve(process.env.TL
 db.exec(`
   PRAGMA journal_mode = WAL;
   PRAGMA synchronous = NORMAL;
+  PRAGMA temp_store = MEMORY;
+  PRAGMA cache_size = -16000;
 
   CREATE TABLE IF NOT EXISTS traffic_daily (
     day        TEXT NOT NULL,
@@ -52,6 +54,8 @@ db.exec(`
     PRIMARY KEY (day, proc, host, proxy)
   );
   CREATE INDEX IF NOT EXISTS idx_td_day ON traffic_daily(day);
+  CREATE INDEX IF NOT EXISTS idx_td_proc_host ON traffic_daily(proc, host);
+  CREATE INDEX IF NOT EXISTS idx_td_rule ON traffic_daily(rule);
 
   CREATE TABLE IF NOT EXISTS timeline (
     minute INTEGER PRIMARY KEY,
@@ -3729,6 +3733,23 @@ function readJsonBody(req, maxBytes = 16 * 1024) {
   });
 }
 
+const apiCache = new Map();
+function getCachedApi(key, ttlMs, compute) {
+  const now = Date.now();
+  const hit = apiCache.get(key);
+  if (hit && now - hit.ts < ttlMs) return hit.val;
+  const val = compute();
+  if (apiCache.size >= 32) {
+    const oldestKey = apiCache.keys().next().value;
+    if (oldestKey !== undefined) apiCache.delete(oldestKey);
+  }
+  apiCache.set(key, { ts: now, val });
+  return val;
+}
+function clearApiCache() {
+  apiCache.clear();
+}
+
 const server = http.createServer(async (req, res) => {
   try {
     let url;
@@ -3740,11 +3761,12 @@ const server = http.createServer(async (req, res) => {
 
     if (url.pathname === "/api/data") {
       try {
-        return json(res, 200, buildSnapshot(url.searchParams.get("day"), {
-          q: url.searchParams.get("q") || "",
-          exit: url.searchParams.get("exit") || "",
-          ruleType: url.searchParams.get("rule") || "",
-        }));
+        const day = url.searchParams.get("day");
+        const q = url.searchParams.get("q") || "";
+        const exit = url.searchParams.get("exit") || "";
+        const ruleType = url.searchParams.get("rule") || "";
+        const cacheKey = `data|${day || ""}|${q}|${exit}|${ruleType}`;
+        return json(res, 200, getCachedApi(cacheKey, 500, () => buildSnapshot(day, { q, exit, ruleType })));
       } catch (e) {
         return json(res, 500, { error: e.message });
       }
@@ -4101,13 +4123,13 @@ const server = http.createServer(async (req, res) => {
 
     if (url.pathname === "/api/stats") {
       try {
-        return json(res, 200, buildStats({
-          range: url.searchParams.get("range") || "7",
-          day: url.searchParams.get("day") || "",
-          q: url.searchParams.get("q") || "",
-          exit: url.searchParams.get("exit") || "",
-          ruleType: url.searchParams.get("rule") || "",
-        }));
+        const range = url.searchParams.get("range") || "7";
+        const day = url.searchParams.get("day") || "";
+        const q = url.searchParams.get("q") || "";
+        const exit = url.searchParams.get("exit") || "";
+        const ruleType = url.searchParams.get("rule") || "";
+        const cacheKey = `stats|${range}|${day}|${q}|${exit}|${ruleType}`;
+        return json(res, 200, getCachedApi(cacheKey, 1000, () => buildStats({ range, day, q, exit, ruleType })));
       } catch (e) {
         return json(res, 500, { error: e.message });
       }
@@ -4327,6 +4349,7 @@ const server = http.createServer(async (req, res) => {
         if (!fs.existsSync(src)) return json(res, 404, { error: "备份文件不存在" });
         // 先备份当前库，再用 ATTACH 逐表覆盖（不关闭主连接，避免 prepare 缓存失效）
         dbBackup();
+        clearApiCache();
         const safeSrc = src.replace(/'/g, "''");
         db.exec(`ATTACH DATABASE '${safeSrc}' AS restore_src`);
         try {
@@ -4495,6 +4518,7 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname === "/api/reset" && req.method === "POST") {
       const day = url.searchParams.get("day");
       try {
+        clearApiCache();
         if (day) {
           db.prepare("DELETE FROM traffic_daily WHERE day = ?").run(day);
           db.prepare("DELETE FROM kernel_day WHERE day = ?").run(day);
@@ -4536,16 +4560,30 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
       return res.end("forbidden");
     }
-    fs.readFile(file, (err, buf) => {
-      if (err) {
+    const isHashedAsset = /^\/assets\/.+-[A-Za-z0-9_-]{6,}\.(?:js|css|woff2?|svg|png)$/i.test(rel);
+    fs.stat(file, (statErr, st) => {
+      if (statErr || !st.isFile()) {
         res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
         return res.end("404");
       }
-      res.writeHead(200, {
-        "Content-Type": MIME[path.extname(file).toLowerCase()] || "application/octet-stream",
-        "Cache-Control": "no-cache",
+      const etag = `"${st.size.toString(16)}-${Math.floor(st.mtimeMs).toString(16)}"`;
+      const cacheControl = isHashedAsset ? "public, max-age=31536000, immutable" : "no-cache";
+      if (!isHashedAsset && req.headers["if-none-match"] === etag) {
+        res.writeHead(304, { ETag: etag, "Cache-Control": cacheControl });
+        return res.end();
+      }
+      fs.readFile(file, (err, buf) => {
+        if (err) {
+          res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+          return res.end("404");
+        }
+        res.writeHead(200, {
+          "Content-Type": MIME[path.extname(file).toLowerCase()] || "application/octet-stream",
+          "Cache-Control": cacheControl,
+          ETag: etag,
+        });
+        res.end(buf);
       });
-      res.end(buf);
     });
   } catch (e) {
     if (!res.headersSent) {

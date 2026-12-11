@@ -91,37 +91,37 @@ export default function StatsPage({ active, store }) {
               </section>
             ) : null}
 
-            <section className="stats-block">
-              <h4 className="stats-block-title">流量趋势折线 <small>下行 / 上行对比，鼠标悬停圆点看具体数值</small></h4>
-              <LineChart
-                rows={days.map((r) => ({ label: r.day.slice(5), down: r.down || 0, up: r.up || 0 }))}
-                theme={store.theme}
-                active={active}
-              />
-            </section>
-
-            <section className="stats-block">
-              <h4 className="stats-block-title">每日流量趋势</h4>
-              <BarChart
-                rows={days}
-                valueOf={(r) => (r.up || 0) + (r.down || 0)}
-                labelOf={(r) => r.day.slice(5)}
-                theme={store.theme}
-                active={active}
-              />
-            </section>
-
-            <section className="stats-block">
-              <h4 className="stats-block-title" id="stats-hours-title">{hourTitle}</h4>
-              <div className="stats-chart stats-chart--hours">
-                <BarChart
-                  rows={(s.hours || []).map((v, h) => ({ h, v }))}
-                  valueOf={(r) => r.v}
-                  labelOf={(r) => String(r.h).padStart(2, "0")}
+            <div className="stats-grid">
+              <section className="stats-block">
+                <h4 className="stats-block-title">流量趋势折线 <small>下行 / 上行对比</small></h4>
+                <LineChart
+                  rows={days.map((r) => ({ label: r.day.slice(5), down: r.down || 0, up: r.up || 0 }))}
                   theme={store.theme}
                   active={active}
                 />
-              </div>
+              </section>
+
+              <section className="stats-block">
+                <h4 className="stats-block-title">每日流量趋势</h4>
+                <BarChart
+                  rows={days}
+                  valueOf={(r) => (r.up || 0) + (r.down || 0)}
+                  labelOf={(r) => r.day.slice(5)}
+                  theme={store.theme}
+                  active={active}
+                />
+              </section>
+            </div>
+
+            <section className="stats-block">
+              <h4 className="stats-block-title" id="stats-hours-title">{hourTitle}</h4>
+              <BarChart
+                rows={(s.hours || []).map((v, h) => ({ h, v }))}
+                valueOf={(r) => r.v}
+                labelOf={(r) => String(r.h).padStart(2, "0")}
+                theme={store.theme}
+                active={active}
+              />
             </section>
 
             <section className="stats-block">
