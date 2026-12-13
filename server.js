@@ -1785,17 +1785,14 @@ function reportMarkdown(kind, stats, budget, title) {
   const m = buildReportMeta(kind, stats);
   const reportTitle = String(title || "流量转发台报告").trim() || "流量转发台报告";
   const lines = [
-    `# ${reportTitle}（${m.periodTag}）`,
-    `> 统计区间：${m.dateRange} · 生成于 ${m.generatedAt}`,
+    `# ${reportTitle}（${m.periodTag} · 仅 Clash 代理）`,
+    `> 统计区间：${m.dateRange} · 生成于 ${m.generatedAt} · 已排除 DIRECT / REJECT`,
     "",
     "## 核心概览",
-    `- 区间总流量：**${fmtBytes(m.total)}**（日均 ${fmtBytes(m.avgDaily)}）`,
+    `- 代理总流量：**${fmtBytes(m.total)}**（日均 ${fmtBytes(m.avgDaily)}）`,
     `- 下行 / 上行：↓ ${fmtBytes(m.down)}（${fmtPct(m.down, m.total)}） / ↑ ${fmtBytes(m.up)}（${fmtPct(m.up, m.total)}）`,
-    `- 活跃天数 / 连接数：${m.activeDays} / ${m.rangeDays} 天 · ${fmtCount(m.totalHits)} 次命中`,
+    `- 活跃天数 / 连接数：${m.activeDays} / ${m.rangeDays} 天 · ${fmtCount(m.totalHits)} 次命中 · ${(stats.proxies || []).length} 个出口节点`,
   ];
-  if (m.proxyBytes + m.directBytes > 0) {
-    lines.push(`- 出口结构：代理 ${fmtBytes(m.proxyBytes)}（${fmtPct(m.proxyBytes, m.proxyBytes + m.directBytes)}） / 直连 ${fmtBytes(m.directBytes)}（${fmtPct(m.directBytes, m.proxyBytes + m.directBytes)}）`);
-  }
   if (m.peakDay && m.peakDay.total > 0) {
     lines.push(`- 峰值日：${m.peakDay.day}（${fmtBytes(m.peakDay.total)}）`);
   }
@@ -1866,47 +1863,58 @@ function reportHtml(kind, stats, budget, title) {
       </tr>
     </table>`;
 
-  // ── 每日趋势迷你柱状条（纯 Table，兼容 QQ 邮箱 / Outlook）──
+  // ── 每日趋势迷你柱状条（兼容桌面 640px 与手机 360px，14 天自动抽稀标签防重叠）──
   const maxDayVal = m.series.reduce((mx, d) => Math.max(mx, d.total), 0);
-  const barMaxPx = 50;
-  const showAllVals = m.series.length <= 7;
-  const colWidthPct = (100 / Math.max(m.series.length, 1)).toFixed(2);
-  const barCells = m.series.map((d) => {
+  const barMaxPx = 48;
+  const totalBars = m.series.length;
+  const showAllVals = totalBars <= 7;
+  const colWidthPct = (100 / Math.max(totalBars, 1)).toFixed(2);
+  const labelIndices = new Set();
+  if (totalBars <= 7) {
+    for (let i = 0; i < totalBars; i++) labelIndices.add(i);
+  } else {
+    labelIndices.add(0);
+    labelIndices.add(totalBars - 1);
+    for (let i = 3; i < totalBars - 2; i += 3) labelIndices.add(i);
+  }
+  const barCells = m.series.map((d, idx) => {
     const isPeak = Boolean(m.peakDay && m.peakDay.total > 0 && d.day === m.peakDay.day);
     const barH = maxDayVal > 0 && d.total > 0 ? Math.max(4, Math.round((d.total / maxDayVal) * barMaxPx)) : 2;
     const barBg = d.total <= 0 ? "#E2E8F0" : isPeak ? "#4F46E5" : "#A5B4FC";
     const lblColor = isPeak ? "#4F46E5" : "#64748B";
     const lblWeight = isPeak ? "700" : "400";
-    const md = d.day.slice(5);
-    const valTxt = (showAllVals || isPeak) && d.total > 0 ? fmtBytes(d.total).replace(/\s+/g, "") : "&nbsp;";
+    const showLbl = labelIndices.has(idx);
+    const md = showLbl ? d.day.slice(5) : "";
+    const valTxt = showAllVals && d.total > 0 ? fmtBytes(d.total).replace(/\s+/g, "") : "";
     return `
-      <td width="${colWidthPct}%" valign="bottom" align="center" style="padding:0 2px;">
+      <td width="${colWidthPct}%" valign="bottom" align="center" style="padding:0 1px;">
         <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
+          ${showAllVals ? `
           <tr>
-            <td align="center" style="padding-bottom:3px;font-family:${MONO};font-size:9px;font-weight:${isPeak ? "700" : "500"};color:${isPeak ? "#4F46E5" : "#64748B"};white-space:nowrap;">${valTxt === "&nbsp;" ? "&nbsp;" : escHtml(valTxt)}</td>
-          </tr>
+            <td align="center" style="padding-bottom:3px;font-family:${MONO};font-size:8.5px;font-weight:${isPeak ? "700" : "500"};color:${isPeak ? "#4F46E5" : "#64748B"};white-space:nowrap;">${valTxt ? escHtml(valTxt) : "&nbsp;"}</td>
+          </tr>` : ""}
           <tr>
             <td height="${barMaxPx}" valign="bottom" align="center" style="height:${barMaxPx}px;">
-              <div title="${escHtml(d.day)}: ${escHtml(fmtBytes(d.total))}" style="width:74%;max-width:26px;height:${barH}px;margin:0 auto;background-color:${barBg};border-radius:3px 3px 0 0;font-size:0;line-height:0;">&nbsp;</div>
+              <div title="${escHtml(d.day)}: ${escHtml(fmtBytes(d.total))}" style="width:72%;max-width:24px;height:${barH}px;margin:0 auto;background-color:${barBg};border-radius:3px 3px 0 0;font-size:0;line-height:0;">&nbsp;</div>
             </td>
           </tr>
           <tr>
-            <td align="center" style="padding-top:5px;font-family:${MONO};font-size:9.5px;font-weight:${lblWeight};color:${lblColor};white-space:nowrap;">${escHtml(md)}</td>
+            <td align="center" style="padding-top:5px;font-family:${MONO};font-size:9px;font-weight:${lblWeight};color:${lblColor};white-space:nowrap;overflow:visible;">${md ? escHtml(md) : "&nbsp;"}</td>
           </tr>
         </table>
       </td>`;
   }).join("");
 
   const peakBadge = m.peakDay && m.peakDay.total > 0
-    ? `<span style="display:inline-block;padding:2px 7px;background-color:#EEF2FF;border:1px solid #C7D2FE;border-radius:999px;font-family:${MONO};font-size:10.5px;font-weight:600;color:#4F46E5;">峰值 ${escHtml(m.peakDay.day.slice(5))} · ${escHtml(fmtBytes(m.peakDay.total))}</span>`
+    ? `<span style="display:inline-block;padding:2px 7px;background-color:#EEF2FF;border:1px solid #C7D2FE;border-radius:999px;font-family:${MONO};font-size:10px;font-weight:600;color:#4F46E5;">峰值 ${escHtml(m.peakDay.day.slice(5))} · ${escHtml(fmtBytes(m.peakDay.total))}</span>`
     : `<span style="color:#94A3B8;">暂无峰值</span>`;
 
   const trendBlock = `
     <tr>
-      <td style="padding:16px 22px 0 22px;">
+      <td style="padding:12px 14px 0 14px;">
         <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background-color:#FFFFFF;border:1px solid #E2E8F0;border-radius:10px;">
           <tr>
-            <td style="padding:13px 14px 12px 14px;">
+            <td style="padding:12px 12px 11px 12px;">
               ${sectionHead(m.rangeDays === 7 ? "近 7 日流量趋势" : "近 14 日流量趋势", peakBadge)}
               <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="table-layout:fixed;border-bottom:1px solid #F1F5F9;padding-bottom:2px;">
                 <tr>${barCells}</tr>
@@ -1967,13 +1975,17 @@ function reportHtml(kind, stats, budget, title) {
     let cardsRow = "";
     if (hasDayBudget && hasMonthBudget) {
       cardsRow = `
-        <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
-          <tr>
-            <td width="49%" valign="top">${renderBudgetCard("今日预算", budget.day)}</td>
-            <td width="2%" style="font-size:0;line-height:0;">&nbsp;</td>
-            <td width="49%" valign="top">${renderBudgetCard(`本月预算 (${budget.monthLabel || ""})`, budget.month)}</td>
-          </tr>
-        </table>`;
+        <div style="font-size:0;text-align:left;">
+          <!--[if mso]><table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"><tr><td width="49%" valign="top"><![endif]-->
+          <div class="half-col" style="display:inline-block;width:100%;max-width:286px;vertical-align:top;margin-bottom:8px;">
+            ${renderBudgetCard("今日预算", budget.day)}
+          </div>
+          <!--[if mso]></td><td width="2%">&nbsp;</td><td width="49%" valign="top"><![endif]-->
+          <div class="half-col half-col--right" style="display:inline-block;width:100%;max-width:286px;vertical-align:top;margin-left:10px;margin-bottom:8px;">
+            ${renderBudgetCard(`本月预算 (${budget.monthLabel || ""})`, budget.month)}
+          </div>
+          <!--[if mso]></td></tr></table><![endif]-->
+        </div>`;
     } else if (hasDayBudget) {
       cardsRow = renderBudgetCard("今日预算", budget.day);
     } else if (hasMonthBudget) {
@@ -2006,10 +2018,10 @@ function reportHtml(kind, stats, budget, title) {
 
     budgetBlock = `
       <tr>
-        <td style="padding:14px 22px 0 22px;">
+        <td style="padding:12px 14px 0 14px;">
           <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background-color:#FFFFFF;border:1px solid #E2E8F0;border-radius:10px;">
             <tr>
-              <td style="padding:13px 14px 13px 14px;">
+              <td style="padding:12px 12px 8px 12px;">
                 ${sectionHead("预算消耗监控", `预警阈值 ${escHtml(budget?.warn ?? 80)}%`)}
                 ${cardsRow}
                 ${itemsHtml}
@@ -2132,11 +2144,20 @@ function reportHtml(kind, stats, budget, title) {
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1.0" />
+<meta name="format-detection" content="telephone=no,date=no,address=no,email=no" />
 <title>${escHtml(reportTitle)}</title>
+<style>
+  @media only screen and (max-width: 580px) {
+    .kpi-grid-cell { width: 49% !important; max-width: none !important; margin-bottom: 6px !important; }
+    .half-col { max-width: 100% !important; margin-left: 0 !important; }
+    .hdr-right { text-align: left !important; margin-top: 8px !important; }
+    .ratio-right { display: block !important; text-align: left !important; margin-top: 3px !important; }
+  }
+</style>
 </head>
 <body style="margin:0;padding:0;background-color:#F8FAFC;font-family:${SANS};color:#0F172A;-webkit-font-smoothing:antialiased;">
   <div style="display:none;max-height:0;overflow:hidden;font-size:1px;line-height:1px;color:#F8FAFC;opacity:0;">${escHtml(preheader)}</div>
-  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background-color:#F8FAFC;padding:20px 10px;">
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background-color:#F8FAFC;padding:12px 6px;">
     <tr>
       <td align="center">
         <table role="presentation" width="640" cellpadding="0" cellspacing="0" border="0" style="width:100%;max-width:640px;background-color:#FFFFFF;border:1px solid #E2E8F0;border-radius:14px;overflow:hidden;">
@@ -2145,74 +2166,91 @@ function reportHtml(kind, stats, budget, title) {
             <td style="height:4px;background-color:#4F46E5;font-size:0;line-height:0;">&nbsp;</td>
           </tr>
 
-          <!-- Header Banner -->
+          <!-- Header Banner（流式自适应） -->
           <tr>
-            <td style="padding:18px 22px 16px 22px;background-color:#F8FAFC;border-bottom:1px solid #E2E8F0;">
-              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
-                <tr>
-                  <td valign="top">
-                    <div style="font-family:${MONO};font-size:10px;font-weight:700;letter-spacing:0.12em;color:#4F46E5;text-transform:uppercase;">TRAFFIC LEDGER · 流量转发台</div>
-                    <div style="margin-top:5px;font-family:${SANS};font-size:19px;font-weight:700;color:#0F172A;line-height:1.3;">
+            <td style="padding:14px 16px;background-color:#F8FAFC;border-bottom:1px solid #E2E8F0;font-size:0;text-align:left;">
+              <div style="display:inline-block;width:100%;max-width:370px;vertical-align:top;">
+                <div style="font-family:${MONO};font-size:10px;font-weight:700;letter-spacing:0.1em;color:#4F46E5;text-transform:uppercase;">TRAFFIC LEDGER · 流量转发台</div>
+                    <div style="margin-top:4px;font-family:${SANS};font-size:18px;font-weight:700;color:#0F172A;line-height:1.3;">
                       ${escHtml(reportTitle)}
-                      <span style="display:inline-block;vertical-align:middle;margin-left:8px;padding:2px 8px;background-color:#EEF2FF;border:1px solid #C7D2FE;border-radius:999px;font-size:10.5px;font-weight:600;color:#4F46E5;">${escHtml(m.periodTag)}</span>
+                      <span style="display:inline-block;vertical-align:middle;margin-left:6px;padding:2px 8px;background-color:#EEF2FF;border:1px solid #C7D2FE;border-radius:999px;font-size:10px;font-weight:600;color:#4F46E5;">${escHtml(m.periodTag)} · 仅代理</span>
                     </div>
-                  </td>
-                  <td valign="top" align="right" style="padding-left:12px;white-space:nowrap;">
-                    <div style="font-family:${MONO};font-size:11.5px;font-weight:700;color:#0F172A;">${escHtml(m.dateRange)}</div>
-                    <div style="margin-top:4px;font-family:${MONO};font-size:10.5px;color:#64748B;">生成于 ${escHtml(m.generatedAt)}</div>
-                  </td>
-                </tr>
-              </table>
+              </div>
+              <div class="hdr-right" style="display:inline-block;width:100%;max-width:225px;vertical-align:top;text-align:right;margin-top:2px;">
+                <div style="font-family:${MONO};font-size:11px;font-weight:700;color:#0F172A;text-decoration:none;">${escHtml(m.dateRange)}</div>
+                <div style="margin-top:3px;font-family:${MONO};font-size:10px;color:#64748B;">生成于 ${escHtml(m.generatedAt)}</div>
+              </div>
             </td>
           </tr>
 
-          <!-- 核心 KPI 四格横排 -->
+          <!-- 核心 KPI（桌面 4 列，手机 2×2 宽松双列） -->
           <tr>
-            <td style="padding:18px 22px 0 22px;">
-              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background-color:#F8FAFC;border:1px solid #E2E8F0;border-radius:10px;table-layout:fixed;">
-                <tr>
-                  <td width="25%" valign="top" style="padding:12px 12px;border-right:1px solid #E2E8F0;">
-                    <div style="font-size:10.5px;font-weight:600;color:#64748B;">区间总流量</div>
-                    <div style="margin-top:4px;font-family:${MONO};font-size:16.5px;font-weight:700;color:#0F172A;white-space:nowrap;">${escHtml(fmtBytes(m.total))}</div>
-                    <div style="margin-top:3px;font-family:${MONO};font-size:10.5px;color:#64748B;">日均 ${escHtml(fmtBytes(m.avgDaily))}</div>
-                  </td>
-                  <td width="25%" valign="top" style="padding:12px 12px;border-right:1px solid #E2E8F0;">
-                    <div style="font-size:10.5px;font-weight:600;color:#64748B;">↓ 下行流量</div>
-                    <div style="margin-top:4px;font-family:${MONO};font-size:16.5px;font-weight:700;color:#4F46E5;white-space:nowrap;">${escHtml(fmtBytes(m.down))}</div>
-                    <div style="margin-top:3px;font-family:${MONO};font-size:10.5px;color:#4F46E5;">占比 ${escHtml(fmtPct(m.down, m.total))}</div>
-                  </td>
-                  <td width="25%" valign="top" style="padding:12px 12px;border-right:1px solid #E2E8F0;">
-                    <div style="font-size:10.5px;font-weight:600;color:#64748B;">↑ 上行流量</div>
-                    <div style="margin-top:4px;font-family:${MONO};font-size:16.5px;font-weight:700;color:#EA580C;white-space:nowrap;">${escHtml(fmtBytes(m.up))}</div>
-                    <div style="margin-top:3px;font-family:${MONO};font-size:10.5px;color:#EA580C;">占比 ${escHtml(fmtPct(m.up, m.total))}</div>
-                  </td>
-                  <td width="25%" valign="top" style="padding:12px 12px;">
-                    <div style="font-size:10.5px;font-weight:600;color:#64748B;">活跃 / 命中</div>
-                    <div style="margin-top:4px;font-family:${MONO};font-size:16.5px;font-weight:700;color:#0F172A;white-space:nowrap;">${m.activeDays}<span style="font-size:12px;font-weight:400;color:#94A3B8;">/${m.rangeDays}天</span></div>
-                    <div style="margin-top:3px;font-family:${MONO};font-size:10.5px;color:#64748B;">${escHtml(fmtCount(m.totalHits))} 次</div>
-                  </td>
-                </tr>
-              </table>
+            <td style="padding:14px 14px 0 14px;">
+              <div style="font-size:0;text-align:left;">
+                <div class="kpi-grid-cell" style="display:inline-block;width:49%;max-width:148px;vertical-align:top;margin-right:1%;margin-bottom:6px;">
+                  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background-color:#F8FAFC;border:1px solid #E2E8F0;border-radius:9px;">
+                    <tr>
+                      <td style="padding:10px 11px;">
+                        <div style="font-family:${SANS};font-size:10.5px;font-weight:600;color:#64748B;">代理总流量</div>
+                        <div style="margin-top:3px;font-family:${MONO};font-size:16px;font-weight:700;color:#0F172A;white-space:nowrap;">${escHtml(fmtBytes(m.total))}</div>
+                        <div style="margin-top:2px;font-family:${MONO};font-size:10px;color:#64748B;white-space:nowrap;">日均 ${escHtml(fmtBytes(m.avgDaily))}</div>
+                      </td>
+                    </tr>
+                  </table>
+                </div>
+                <div class="kpi-grid-cell" style="display:inline-block;width:49%;max-width:148px;vertical-align:top;margin-right:1%;margin-bottom:6px;">
+                  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background-color:#F8FAFC;border:1px solid #E2E8F0;border-radius:9px;">
+                    <tr>
+                      <td style="padding:10px 11px;">
+                        <div style="font-family:${SANS};font-size:10.5px;font-weight:600;color:#64748B;">↓ 下行流量</div>
+                        <div style="margin-top:3px;font-family:${MONO};font-size:16px;font-weight:700;color:#4F46E5;white-space:nowrap;">${escHtml(fmtBytes(m.down))}</div>
+                        <div style="margin-top:2px;font-family:${MONO};font-size:10px;color:#4F46E5;white-space:nowrap;">占比 ${escHtml(fmtPct(m.down, m.total))}</div>
+                      </td>
+                    </tr>
+                  </table>
+                </div>
+                <div class="kpi-grid-cell" style="display:inline-block;width:49%;max-width:148px;vertical-align:top;margin-right:1%;margin-bottom:6px;">
+                  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background-color:#F8FAFC;border:1px solid #E2E8F0;border-radius:9px;">
+                    <tr>
+                      <td style="padding:10px 11px;">
+                        <div style="font-family:${SANS};font-size:10.5px;font-weight:600;color:#64748B;">↑ 上行流量</div>
+                        <div style="margin-top:3px;font-family:${MONO};font-size:16px;font-weight:700;color:#EA580C;white-space:nowrap;">${escHtml(fmtBytes(m.up))}</div>
+                        <div style="margin-top:2px;font-family:${MONO};font-size:10px;color:#EA580C;white-space:nowrap;">占比 ${escHtml(fmtPct(m.up, m.total))}</div>
+                      </td>
+                    </tr>
+                  </table>
+                </div>
+                <div class="kpi-grid-cell" style="display:inline-block;width:49%;max-width:148px;vertical-align:top;margin-bottom:6px;">
+                  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background-color:#F8FAFC;border:1px solid #E2E8F0;border-radius:9px;">
+                    <tr>
+                      <td style="padding:10px 11px;">
+                        <div style="font-family:${SANS};font-size:10.5px;font-weight:600;color:#64748B;">活跃 / 命中</div>
+                        <div style="margin-top:3px;font-family:${MONO};font-size:16px;font-weight:700;color:#0F172A;white-space:nowrap;">${m.activeDays}<span style="font-size:11.5px;font-weight:400;color:#94A3B8;">/${m.rangeDays}天</span></div>
+                        <div style="margin-top:2px;font-family:${MONO};font-size:10px;color:#64748B;white-space:nowrap;">${escHtml(fmtCount(m.totalHits))} 次</div>
+                      </td>
+                    </tr>
+                  </table>
+                </div>
+              </div>
 
               <!-- 下行/上行比例条 + 代理/直连摘要条 -->
-              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin-top:10px;background-color:#EA580C;border-radius:999px;overflow:hidden;">
+              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin-top:4px;background-color:#EA580C;border-radius:999px;overflow:hidden;">
                 <tr>
                   <td width="${downPctNum.toFixed(1)}%" style="height:5px;background-color:#4F46E5;font-size:0;line-height:0;">&nbsp;</td>
                   <td width="${upPctNum.toFixed(1)}%" style="height:5px;background-color:#EA580C;font-size:0;line-height:0;">&nbsp;</td>
                 </tr>
               </table>
-              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin-top:6px;">
-                <tr>
-                  <td style="font-family:${MONO};font-size:10.5px;color:#475569;">
-                    <span style="display:inline-block;width:7px;height:7px;border-radius:50%;background-color:#4F46E5;vertical-align:middle;margin-right:4px;"></span><span style="color:#4F46E5;font-weight:600;">↓ 下行 ${downPctNum.toFixed(1)}%</span>
-                    &nbsp;&nbsp;
-                    <span style="display:inline-block;width:7px;height:7px;border-radius:50%;background-color:#EA580C;vertical-align:middle;margin-right:4px;"></span><span style="color:#EA580C;font-weight:600;">↑ 上行 ${upPctNum.toFixed(1)}%</span>
-                  </td>
-                  <td align="right" style="font-family:${MONO};font-size:10.5px;color:#64748B;">
-                    代理 <strong style="color:#334155;">${escHtml(fmtBytes(m.proxyBytes))}</strong> (${escHtml(fmtPct(m.proxyBytes, proxyTotal))}) · 直连 ${escHtml(fmtBytes(m.directBytes))} (${escHtml(fmtPct(m.directBytes, proxyTotal))})
-                  </td>
-                </tr>
-              </table>
+              <div style="margin-top:6px;font-family:${MONO};font-size:10.5px;color:#475569;line-height:1.5;">
+                <span>
+                  <span style="display:inline-block;width:7px;height:7px;border-radius:50%;background-color:#4F46E5;vertical-align:middle;margin-right:4px;"></span><span style="color:#4F46E5;font-weight:600;">↓ 下行 ${downPctNum.toFixed(1)}%</span>
+                  &nbsp;&nbsp;
+                  <span style="display:inline-block;width:7px;height:7px;border-radius:50%;background-color:#EA580C;vertical-align:middle;margin-right:4px;"></span><span style="color:#EA580C;font-weight:600;">↑ 上行 ${upPctNum.toFixed(1)}%</span>
+                </span>
+                <span class="ratio-right" style="float:right;color:#64748B;">
+                  仅统计 Clash 代理 · ${(stats.proxies || []).length} 个出口节点
+                </span>
+                <div style="clear:both;font-size:0;line-height:0;">&nbsp;</div>
+              </div>
             </td>
           </tr>
 
@@ -2224,10 +2262,10 @@ function reportHtml(kind, stats, budget, title) {
 
           <!-- Top 5 域名 -->
           <tr>
-            <td style="padding:14px 22px 0 22px;">
+            <td style="padding:12px 14px 0 14px;">
               <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background-color:#FFFFFF;border:1px solid #E2E8F0;border-radius:10px;">
                 <tr>
-                  <td style="padding:13px 14px 10px 14px;">
+                  <td style="padding:12px 12px 10px 12px;">
                     ${sectionHead("流量 TOP 5 域名", topHosts.length ? `Top 5 占总流量 ${escHtml(fmtPct(topHostsSum, m.total))}` : "")}
                     <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
                       ${hostRows}
@@ -2238,39 +2276,46 @@ function reportHtml(kind, stats, budget, title) {
             </td>
           </tr>
 
-          <!-- Top 5 进程 + 出口节点分布 双栏并排 -->
+          <!-- Top 5 进程 + 出口节点分布（桌面双栏，手机自动全宽堆叠） -->
           <tr>
-            <td style="padding:14px 22px 18px 22px;">
-              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
-                <tr>
-                  <td width="49%" valign="top" style="background-color:#FFFFFF;border:1px solid #E2E8F0;border-radius:10px;padding:13px 14px 10px 14px;">
-                    ${sectionHead("TOP 5 进程")}
-                    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
-                      ${procRows}
-                    </table>
-                  </td>
-                  <td width="2%" style="font-size:0;line-height:0;">&nbsp;</td>
-                  <td width="49%" valign="top" style="background-color:#FFFFFF;border:1px solid #E2E8F0;border-radius:10px;padding:13px 14px 10px 14px;">
-                    ${sectionHead("出口节点分布")}
-                    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
-                      ${proxyRows}
-                    </table>
-                  </td>
-                </tr>
-              </table>
+            <td style="padding:12px 14px 14px 14px;font-size:0;text-align:left;">
+              <div class="half-col" style="display:inline-block;width:100%;max-width:298px;vertical-align:top;margin-bottom:10px;">
+                <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background-color:#FFFFFF;border:1px solid #E2E8F0;border-radius:10px;">
+                  <tr>
+                    <td style="padding:12px 12px 10px 12px;">
+                      ${sectionHead("TOP 5 进程")}
+                      <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
+                        ${procRows}
+                      </table>
+                    </td>
+                  </tr>
+                </table>
+              </div>
+              <div class="half-col half-col--right" style="display:inline-block;width:100%;max-width:298px;vertical-align:top;margin-left:12px;margin-bottom:10px;">
+                <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background-color:#FFFFFF;border:1px solid #E2E8F0;border-radius:10px;">
+                  <tr>
+                    <td style="padding:12px 12px 10px 12px;">
+                      ${sectionHead("出口节点分布")}
+                      <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
+                        ${proxyRows}
+                      </table>
+                    </td>
+                  </tr>
+                </table>
+              </div>
             </td>
           </tr>
 
           <!-- Footer -->
           <tr>
-            <td style="padding:12px 22px;background-color:#F8FAFC;border-top:1px solid #E2E8F0;">
+            <td style="padding:11px 16px;background-color:#F8FAFC;border-top:1px solid #E2E8F0;">
               <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
                 <tr>
-                  <td style="font-family:${SANS};font-size:11px;color:#64748B;">
-                    <strong style="color:#334155;">流量转发台 · Traffic Ledger</strong> · 本机 Clash Verge / Mihomo 实时统计口径
+                  <td style="font-family:${SANS};font-size:10.5px;color:#64748B;">
+                    <strong style="color:#334155;">流量转发台 · Traffic Ledger</strong> · 仅统计 Clash 代理订阅流量（已排除直连）
                   </td>
-                  <td align="right" style="font-family:${MONO};font-size:10.5px;color:#94A3B8;white-space:nowrap;">
-                    ${escHtml(m.periodTag)} · ${escHtml(m.today)}
+                  <td align="right" style="font-family:${MONO};font-size:10px;color:#94A3B8;white-space:nowrap;">
+                    ${escHtml(m.periodTag)}
                   </td>
                 </tr>
               </table>
@@ -2455,7 +2500,7 @@ function sendSmtpMail({ host, port, security = "ssl", user = "", pass = "", from
 async function pushReport() {
   const cfg = readReports();
   const kind = cfg.days === 7 ? "weekly" : "monthly";
-  const stats = buildStats({ range: cfg.days === 7 ? "7" : "30", day: "all" });
+  const stats = buildStats({ range: cfg.days === 7 ? "7" : "30", day: "all", exit: "proxied" });
   const budget = buildBudgetDetail();
   const title = cfg.title || "流量报告";
   const text = reportMarkdown(kind, stats, budget, title);
@@ -3325,6 +3370,176 @@ function buildBudgetStatus(today) {
     };
   };
   return { day: item(b.day, u.dayUsed), month: item(b.month, u.monthUsed), warn: b.warn, monthLabel: u.month };
+}
+
+const HANAMI_FILE = path.join(ROOT, "hanami.json");
+const HANAMI_INTERVALS = [15, 30, 60, 300, 900, 3600];
+
+function readHanamiCfg() {
+  try {
+    const j = JSON.parse(fs.readFileSync(HANAMI_FILE, "utf8"));
+    return {
+      enabled: Boolean(j.enabled),
+      url: String(j.url || "").trim(),
+      token: String(j.token || "").trim(),
+      serverUrl: String(j.serverUrl || "").trim(),
+      serverToken: String(j.serverToken || "").trim(),
+      id: String(j.id || "traffic-ledger").trim() || "traffic-ledger",
+      name: String(j.name || "本机 Clash 代理流量").trim() || "本机 Clash 代理流量",
+      interval: HANAMI_INTERVALS.includes(Number(j.interval)) ? Number(j.interval) : 60,
+    };
+  } catch {
+    return { enabled: false, url: "", token: "", serverUrl: "", serverToken: "", id: "traffic-ledger", name: "本机 Clash 代理流量", interval: 60 };
+  }
+}
+
+function writeHanamiCfg(obj) {
+  const prev = readHanamiCfg();
+  const id = String(obj.id || prev.id || "traffic-ledger").trim().toLowerCase().replace(/[^a-z0-9-]/g, "").slice(0, 40) || "traffic-ledger";
+  const interval = HANAMI_INTERVALS.includes(Number(obj.interval)) ? Number(obj.interval) : prev.interval;
+  const saved = {
+    enabled: Boolean(obj.enabled),
+    url: String(obj.url ?? prev.url ?? "").trim().slice(0, 500),
+    token: obj.token === undefined ? prev.token : String(obj.token || "").trim().slice(0, 300),
+    serverUrl: String(obj.serverUrl ?? prev.serverUrl ?? "").trim().slice(0, 500),
+    serverToken: obj.serverToken === undefined ? prev.serverToken : String(obj.serverToken || "").trim().slice(0, 300),
+    id,
+    name: String(obj.name ?? prev.name ?? "本机 Clash 代理流量").trim().slice(0, 40) || "本机 Clash 代理流量",
+    interval,
+  };
+  fs.writeFileSync(HANAMI_FILE, JSON.stringify(saved, null, 2), "utf8");
+  return saved;
+}
+
+function buildHanamiSnapshot(cfg = readHanamiCfg()) {
+  const today = dayStr(Date.now());
+  const todayStats = buildStats({ range: "7", day: today, exit: "proxied" });
+  const budget = buildBudgetDetail(today);
+  const proxiedActive = (state.conns || []).filter((c) => c.proxy && c.proxy !== "DIRECT" && c.proxy !== "REJECT");
+  const proxiedDownRate = Math.round(Number(rate.down) || 0);
+  const proxiedUpRate = Math.round(Number(rate.up) || 0);
+  const todayTotal = Number(todayStats.totals?.total) || 0;
+  const monthUsed = Number(budget.month?.used) || 0;
+  const toMb = (b) => Number((Number(b || 0) / 1048576).toFixed(2));
+  const dayPct = budget.day?.limit ? Number(((budget.day.pct || 0) * 100).toFixed(1)) : 0;
+  const monthPct = budget.month?.limit ? Number(((budget.month.pct || 0) * 100).toFixed(1)) : 0;
+
+  let status = "ok";
+  if (!state.online) status = "degraded";
+  if (budget.day?.level === "over" || budget.month?.level === "over") status = "degraded";
+
+  const curNode = state.node || "—";
+  const msg = !state.online
+    ? `Clash 内核未连接 · 今日代理 ${fmtBytes(todayTotal)}`
+    : `今日代理 ${fmtBytes(todayTotal)} · 实时 ↓${fmtBytes(proxiedDownRate)}/s ↑${fmtBytes(proxiedUpRate)}/s · 节点 ${curNode}`;
+
+  return {
+    id: cfg.id,
+    name: cfg.name,
+    interval: cfg.interval,
+    version: 1,
+    status,
+    message: msg.slice(0, 240),
+    metrics: {
+      proxy_down_rate_bps: proxiedDownRate,
+      proxy_up_rate_bps: proxiedUpRate,
+      proxy_today_mb: toMb(todayTotal),
+      proxy_month_mb: toMb(monthUsed),
+      proxy_active_conns: proxiedActive.length,
+      proxy_budget_day_pct: dayPct,
+      proxy_budget_month_pct: monthPct,
+    },
+    data: {
+      today,
+      node: curNode,
+      online: Boolean(state.online),
+      topHosts: (todayStats.hosts || []).slice(0, 5).map((h) => ({
+        host: h.host, up: h.up || 0, down: h.down || 0, total: (h.up || 0) + (h.down || 0),
+      })),
+      topProcs: (todayStats.procs || []).slice(0, 5).map((p) => ({
+        proc: p.proc, up: p.up || 0, down: p.down || 0, hits: p.hits || 0,
+      })),
+      proxies: (todayStats.proxies || []).slice(0, 5).map((x) => ({
+        name: x.name, up: x.up || 0, down: x.down || 0,
+      })),
+      budget: {
+        dayUsed: budget.day?.used || 0,
+        dayLimit: budget.day?.limit || 0,
+        monthUsed,
+        monthLimit: budget.month?.limit || 0,
+      },
+      reportedAt: new Date().toISOString(),
+    },
+  };
+}
+
+let hanamiBusy = false;
+async function pushToHanami() {
+  if (hanamiBusy) return { ok: false, skipped: true };
+  const cfg = readHanamiCfg();
+  if (!cfg.url || !cfg.token) throw new Error("请先配置 Hanami 地址和推送令牌");
+  hanamiBusy = true;
+  try {
+    const body = buildHanamiSnapshot(cfg);
+    const resp = await fetch(cfg.url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${cfg.token}`,
+      },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(8000),
+    });
+    const text = await resp.text();
+    let parsed = {};
+    try { parsed = JSON.parse(text); } catch { /* ignore */ }
+    if (!resp.ok) throw new Error(parsed.error || `HTTP ${resp.status}`);
+    if (cfg.serverUrl && cfg.serverToken) {
+      const monthStats = buildStats({ range: "30", day: "all", exit: "proxied" });
+      const recent = buildStats({ range: "7", day: body.data.today, exit: "proxied" });
+      const recRows = [];
+      for (const h of (recent.hosts || []).slice(0, 40)) {
+        recRows.push({
+          ts: Date.now(),
+          day: body.data.today,
+          host: h.host,
+          proc: (recent.procs?.[0]?.proc || "clash"),
+          proxy: body.data.node || "—",
+          up: h.up || 0,
+          down: h.down || 0,
+          hits: h.hits || 1,
+        });
+      }
+      await fetch(cfg.serverUrl, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${cfg.serverToken}`,
+        },
+        body: JSON.stringify({
+          ts: Date.now(),
+          today: body.data.today,
+          node: body.data.node,
+          online: body.data.online,
+          downRate: body.metrics.proxy_down_rate_bps,
+          upRate: body.metrics.proxy_up_rate_bps,
+          todayTotal: Math.round((body.metrics.proxy_today_mb || 0) * 1048576),
+          monthUsed: Math.round((body.metrics.proxy_month_mb || 0) * 1048576),
+          activeConns: body.metrics.proxy_active_conns,
+          budget: body.data.budget,
+          topHosts: body.data.topHosts,
+          topProcs: body.data.topProcs,
+          proxies: body.data.proxies,
+          daysHistory: monthStats.days || [],
+          recentRecords: recRows,
+        }),
+        signal: AbortSignal.timeout(8000),
+      }).catch(() => {});
+    }
+    return { ok: true, result: parsed };
+  } finally {
+    hanamiBusy = false;
+  }
 }
 
 const REPORTS_FILE = path.join(ROOT, "reports.json");
@@ -4299,6 +4514,27 @@ const server = http.createServer(async (req, res) => {
       }
     }
 
+    /* ── Hanami 代理流量推送配置 / 立即上报 ── */
+    if (url.pathname === "/api/hanami/config") {
+      try {
+        if (req.method === "POST") {
+          const saved = writeHanamiCfg(await readJsonBody(req));
+          return json(res, 200, { ok: true, config: { ...saved, token: saved.token ? "****" : "" } });
+        }
+        const cfg = readHanamiCfg();
+        return json(res, 200, { config: { ...cfg, token: cfg.token ? "****" : "" } });
+      } catch (e) {
+        return json(res, 500, { error: e.message });
+      }
+    }
+    if (url.pathname === "/api/hanami/push" && req.method === "POST") {
+      try {
+        return json(res, 200, await pushToHanami());
+      } catch (e) {
+        return json(res, 500, { error: e.message });
+      }
+    }
+
     /* ── 数据库维护：备份 / 恢复 / VACUUM / 导出 CSV ── */
     if (url.pathname === "/api/db/backup" && req.method === "POST") {
       try {
@@ -4637,6 +4873,26 @@ const server = http.createServer(async (req, res) => {
       pushReport().catch((e) => console.error("定时报告推送失败：", e.message));
     } catch { /* ignore */ }
   }, 5 * 60 * 1000).unref();
+
+  // Hanami 定时上报：仅推送 Clash 代理流量快照
+  let lastHanamiPush = 0;
+  setTimeout(() => {
+    const cfg = readHanamiCfg();
+    if (cfg.enabled && cfg.url && cfg.token) {
+      lastHanamiPush = Date.now();
+      pushToHanami().catch((e) => console.error("Hanami 上报失败：", e.message));
+    }
+  }, 3000).unref();
+  setInterval(() => {
+    try {
+      const cfg = readHanamiCfg();
+      if (!cfg.enabled || !cfg.url || !cfg.token) return;
+      const now = Date.now();
+      if (now - lastHanamiPush < cfg.interval * 1000) return;
+      lastHanamiPush = now;
+      pushToHanami().catch((e) => console.error("Hanami 上报失败：", e.message));
+    } catch { /* ignore */ }
+  }, 5000).unref();
 
   server.listen(PORT, "127.0.0.1", () => {
     console.log(`流量转发台 → http://127.0.0.1:${PORT}`);
