@@ -8,6 +8,7 @@ budget.json
 subscription.json
 checkin.json
 reports.json
+hanami.json
 
 # 截图与临时产物
 _shots/

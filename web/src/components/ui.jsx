@@ -375,7 +375,11 @@ export function Modal({ open, title, onClose, children, width = "520px", classNa
   const { mounted, closing } = useAnimatedPresence(open, 175);
   useEffect(() => {
     if (!open) return;
-    const onKey = (e) => { if (e.key === "Escape") onClose?.(); };
+    const onKey = (e) => {
+      if (e.key !== "Escape") return;
+      if (document.querySelector(".rui-select.is-open")) return;
+      onClose?.();
+    };
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
   }, [open, onClose]);
@@ -405,7 +409,11 @@ export function Drawer({ open, title, onClose, children, footer, className = "" 
   const { mounted, closing } = useAnimatedPresence(open, 190);
   useEffect(() => {
     if (!open) return;
-    const onKey = (e) => { if (e.key === "Escape") onClose?.(); };
+    const onKey = (e) => {
+      if (e.key !== "Escape") return;
+      if (document.querySelector(".rui-select.is-open")) return;
+      onClose?.();
+    };
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
   }, [open, onClose]);

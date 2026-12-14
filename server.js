@@ -16,22 +16,43 @@ const { spawn, execFile, execFileSync } = require("child_process");
 const { DatabaseSync } = require("node:sqlite");
 
 const PORT = Number(process.env.PORT || 7900);
+const IS_SERVER = process.env.TRAFFIC_MODE === "server";
+const HOST = process.env.HOST || (IS_SERVER ? "0.0.0.0" : "127.0.0.1");
 // 轮询间隔：越短越不容易漏掉秒级短连接（可用环境变量 POLL_MS 调整）
 const POLL_MS = Number(process.env.POLL_MS || 250);
 const NODE_REFRESH_MS = 15000;
 const ROOT = __dirname;
+const DATA_DIR = process.env.TRAFFIC_DATA ? path.resolve(process.env.TRAFFIC_DATA) : ROOT;
+fs.mkdirSync(DATA_DIR, { recursive: true });
 const PUBLIC = path.join(ROOT, "public");
-const DB_FILE = path.join(ROOT, "traffic.db");
+const DB_FILE = path.join(DATA_DIR, IS_SERVER ? "traffic-server.sqlite" : "traffic.db");
+const RESOLVED_DB_FILE = process.env.TL_DB_FILE ? path.resolve(process.env.TL_DB_FILE) : DB_FILE;
+
+const PASSWORD = process.env.TRAFFIC_PASSWORD || "";
+const INGEST_TOKEN = process.env.TRAFFIC_INGEST_TOKEN || "";
+const shaBuf = (s) => crypto.createHash("sha256").update(String(s)).digest();
+const shaHex = (s) => crypto.createHash("sha256").update(String(s)).digest("hex");
+const pwDigest = shaHex(PASSWORD);
+const boardKey = process.env.CREDENTIALS_DIRECTORY && fs.existsSync(path.join(process.env.CREDENTIALS_DIRECTORY, "traffic-board"))
+  ? fs.readFileSync(path.join(process.env.CREDENTIALS_DIRECTORY, "traffic-board"), "utf8").trim()
+  : "";
+function fromHanami(req) {
+  const key = req.headers["x-hanami-service"];
+  return boardKey.length >= 32
+    && ["127.0.0.1", "::ffff:127.0.0.1"].includes(req.socket.remoteAddress)
+    && typeof key === "string"
+    && crypto.timingSafeEqual(shaBuf(key), shaBuf(boardKey));
+}
 
 /* Clash Verge 配置目录与订阅设置 */
 const APPDATA = process.env.APPDATA || path.join(process.env.USERPROFILE || "", "AppData", "Roaming");
 const CLASH_DIR = path.join(APPDATA, "io.github.clash-verge-rev.clash-verge-rev");
-const SUB_FILE = path.join(ROOT, "subscription.json"); // { url, name } — 用户手动填的订阅地址
-const CHECKIN_FILE = path.join(ROOT, "checkin.json"); // iKuuu 每日签到配置与状态（含 Cookie，仅存本机）
+const SUB_FILE = path.join(DATA_DIR, "subscription.json"); // { url, name } — 用户手动填的订阅地址
+const CHECKIN_FILE = path.join(DATA_DIR, "checkin.json"); // iKuuu 每日签到配置与状态
 
 /* ══════════════════════════ 数据库 ══════════════════════════ */
 
-const db = new DatabaseSync(process.env.TL_DB_FILE ? path.resolve(process.env.TL_DB_FILE) : DB_FILE);
+const db = new DatabaseSync(RESOLVED_DB_FILE);
 db.exec(`
   PRAGMA journal_mode = WAL;
   PRAGMA synchronous = NORMAL;
@@ -151,6 +172,12 @@ db.exec(`
   );
   CREATE INDEX IF NOT EXISTS idx_cf_ts ON capture_flow(ts);
   CREATE INDEX IF NOT EXISTS idx_cf_host ON capture_flow(host);
+
+  CREATE TABLE IF NOT EXISTS sessions (
+    token   TEXT PRIMARY KEY,
+    expires INTEGER NOT NULL,
+    pw      TEXT NOT NULL
+  );
 `);
 
 // 旧库补列：进程归因与完整正文标记
@@ -916,6 +943,8 @@ function buildSnapshot(day, opts = {}) {
   return {
     now: Date.now(),
     today,
+    mode: IS_SERVER ? "server" : "client",
+    hasServerSync: !IS_SERVER && Boolean(readHanamiCfg().serverUrl),
     status: {
       online: state.online,
       version: state.version,
@@ -1646,16 +1675,16 @@ function replayCaptureFlow(id, patch) {
   });
 }
 
-function captureRulesFromHosts(hosts, action) {
+function captureRulesFromHosts(hosts, action, proxyTarget = "PROXY") {
   const rules = [];
   const seen = new Set();
   for (const raw of hosts) {
-    const host = String(raw || "").trim().toLowerCase().replace(/^\*\.?/, "");
-    if (!host || !/^[a-z0-9.-]+(:\d+)?$/.test(host) || seen.has(host)) continue;
+    const host = String(raw || "").trim().toLowerCase().replace(/^[a-z]+:\/\//, "").replace(/[/?#].*$/, "").replace(/:\d+$/, "").replace(/^\*\.?/, "");
+    if (!host || !/^[a-z0-9.-]+$/.test(host) || seen.has(host)) continue;
     seen.add(host);
     if (action === "reject") rules.push(`DOMAIN,${host},REJECT`);
     else if (action === "direct") rules.push(`DOMAIN,${host},DIRECT`);
-    else rules.push(`DOMAIN,${host},PROXY`);
+    else rules.push(`DOMAIN,${host},${proxyTarget || "PROXY"}`);
   }
   if (!rules.length) throw new Error("没有可用的域名");
   return rules;
@@ -2942,19 +2971,37 @@ function currentProfile() {
 
 const RUNTIME_CFG = path.join(CLASH_ROOT, "clash-verge.yaml");
 
+function normalizeDomainRulePayload(raw) {
+  let s = String(raw || "").trim();
+  if (/^[a-z]+:\/\//i.test(s) || s.includes("/")) {
+    s = s.replace(/^[a-z]+:\/\//i, "").replace(/[/?#].*$/, "").replace(/:\d+$/, "");
+  }
+  return s.replace(/\.+$/, "").trim();
+}
+
 function validateRuleText(rule, action) {
   const s = String(rule || "").trim();
   if (!s || s.length > 300 || /[\r\n]/.test(s)) throw new Error("规则内容为空或过长");
   const parts = s.split(",").map((x) => x.trim());
   if (parts.length < 3) throw new Error("规则格式应为「类型,匹配内容,出口」");
-  if (!/^[A-Za-z0-9-]+$/.test(parts[0])) throw new Error("规则类型不合法");
+  const type = parts[0].toUpperCase();
+  if (!/^[A-Z0-9-]+$/.test(type)) throw new Error("规则类型不合法");
+  parts[0] = type;
+  if (action === "add" && /^(DOMAIN|DOMAIN-SUFFIX|DOMAIN-KEYWORD)$/.test(type)) {
+    parts[1] = normalizeDomainRulePayload(parts[1]);
+  }
   if (!parts[1] || !parts[2]) throw new Error("匹配内容和出口不能为空");
-  if (action === "add" && parts[0] === "MATCH") throw new Error("MATCH 是终结规则，不能新增");
+  if (action === "add" && type === "MATCH") throw new Error("MATCH 是终结规则，不能新增");
   return parts.join(",");
 }
 
+function ruleCompareKey(v) {
+  const p = String(v || "").split(",").map((x) => x.trim());
+  return [(p[0] || "").toUpperCase().replace(/-/g, ""), p[1] || "", p[2] || ""].join(",");
+}
+
 /** 在 YAML 文本中增删 rules 块里的一条规则（保持原文格式，不整体重排） */
-function modifyRulesYaml(text, action, rule) {
+function modifyRulesYaml(text, action, rule, opts = {}) {
   const lines = text.split(/\r?\n/);
   const start = lines.findIndex((l) => /^rules:\s*(?:#.*)?$/.test(l));
   if (start < 0) {
@@ -2977,27 +3024,34 @@ function modifyRulesYaml(text, action, rule) {
   const items = [];
   for (let i = start + 1; i < end; i++) if (isItem(lines[i])) items.push({ i, v: valueOf(lines[i]) });
 
+  const targetKey = ruleCompareKey(rule);
   if (action === "delete") {
     // 内核 /rules 返回的类型是 ProcessName / IPCIDR 这类写法，与配置里的
     // PROCESS-NAME / IP-CIDR 不同，比对时统一大小写并去掉连字符
-    const key = (v) => {
-      const p = v.split(",").map((x) => x.trim());
-      return [p[0].toUpperCase().replace(/-/g, ""), p[1], p[2]].join(",");
-    };
-    const target = key(rule);
-    const hit = items.find((it) => key(it.v) === target);
+    const hit = items.find((it) => ruleCompareKey(it.v) === targetKey);
     if (!hit) throw new Error("规则不存在或已被修改");
     lines.splice(hit.i, 1);
     return lines.join("\n");
   }
 
+  if (items.some((it) => ruleCompareKey(it.v) === targetKey)) {
+    throw new Error("该规则已存在，无需重复添加");
+  }
+
   const indent = items.length ? (lines[items[0].i].match(/^(\s*)-/) || ["", ""])[1] : "";
   const safe = /[#'"]/.test(rule) ? "'" + rule.replace(/'/g, "''") + "'" : rule;
   const line = indent + "- " + safe;
-  const matchItem = items.find((it) => /^MATCH\b/i.test(it.v));
-  if (matchItem) lines.splice(matchItem.i, 0, line);
-  else if (items.length) lines.splice(items[items.length - 1].i + 1, 0, line);
-  else lines.splice(start + 1, 0, line);
+  const position = opts.position === "before-match" ? "before-match" : "top";
+  if (position === "top") {
+    const firstItem = items[0];
+    if (firstItem) lines.splice(firstItem.i, 0, line);
+    else lines.splice(start + 1, 0, line);
+  } else {
+    const matchItem = items.find((it) => /^MATCH\b/i.test(it.v));
+    if (matchItem) lines.splice(matchItem.i, 0, line);
+    else if (items.length) lines.splice(items[items.length - 1].i + 1, 0, line);
+    else lines.splice(start + 1, 0, line);
+  }
   return lines.join("\n");
 }
 
@@ -3295,7 +3349,7 @@ async function doIkuuuCheckin(force = false) {
  * 只做「用了多少 / 配额的百分之几」的呈现与超限高亮，不阻断任何流量。
  */
 
-const BUDGET_FILE = path.join(ROOT, "budget.json");
+const BUDGET_FILE = path.join(DATA_DIR, "budget.json");
 const BUDGET_MAX = 1024 ** 4; // 1 TB 上限，防止误填把进度条压成 0
 
 function readBudget() {
@@ -3372,7 +3426,7 @@ function buildBudgetStatus(today) {
   return { day: item(b.day, u.dayUsed), month: item(b.month, u.monthUsed), warn: b.warn, monthLabel: u.month };
 }
 
-const HANAMI_FILE = path.join(ROOT, "hanami.json");
+const HANAMI_FILE = path.join(DATA_DIR, "hanami.json");
 const HANAMI_INTERVALS = [15, 30, 60, 300, 900, 3600];
 
 function readHanamiCfg() {
@@ -3542,7 +3596,57 @@ async function pushToHanami() {
   }
 }
 
-const REPORTS_FILE = path.join(ROOT, "reports.json");
+let serverInitialSynced = false;
+async function pushToServer(cfg = readHanamiCfg()) {
+  if (IS_SERVER || !cfg.serverUrl || !cfg.serverToken) return { ok: false, skipped: true };
+  const today = dayStr(Date.now());
+  const includeHistory = !serverInitialSynced;
+  const trafficDaily = includeHistory
+    ? db.prepare("SELECT day, proc, host, proxy, rule, rule_payload, network, up, down, hits, first_seen, last_seen FROM traffic_daily").all()
+    : db.prepare("SELECT day, proc, host, proxy, rule, rule_payload, network, up, down, hits, first_seen, last_seen FROM traffic_daily WHERE day = ?").all(today);
+  const startMin = Math.floor(new Date(today + "T00:00:00").getTime() / 60000);
+  const timeline = includeHistory
+    ? db.prepare("SELECT minute, up, down FROM timeline ORDER BY minute DESC LIMIT 20000").all()
+    : db.prepare("SELECT minute, up, down FROM timeline WHERE minute >= ?").all(startMin);
+  const kernelDays = includeHistory
+    ? db.prepare("SELECT day, up, down FROM kernel_day").all()
+    : db.prepare("SELECT day, up, down FROM kernel_day WHERE day = ?").all(today);
+  const connLog = db.prepare("SELECT id, day, proc, proc_path, host, dest_ip, dest_port, network, type, proxy, chains, rule, rule_payload, start, first_seen, last_seen, up, down FROM conn_log WHERE day = ? ORDER BY last_seen DESC LIMIT 120").all(today);
+  const events = db.prepare("SELECT ts, kind, message, detail FROM events ORDER BY ts DESC LIMIT 30").all();
+
+  const resp = await fetch(cfg.serverUrl, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${cfg.serverToken}`,
+    },
+    body: JSON.stringify({
+      ts: Date.now(),
+      online: Boolean(state.online),
+      version: state.version || "",
+      lastError: state.lastError || null,
+      node: state.node || "",
+      groups: state.groups || [],
+      downRate: Math.round(Number(rate.down) || 0),
+      upRate: Math.round(Number(rate.up) || 0),
+      session: { ...session },
+      kernelUp: state.kernelUp || 0,
+      kernelDown: state.kernelDown || 0,
+      conns: (state.conns || []).slice(0, 300),
+      trafficDaily,
+      timeline,
+      kernelDays,
+      connLog,
+      events,
+    }),
+    signal: AbortSignal.timeout(10000),
+  });
+  if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+  serverInitialSynced = true;
+  return { ok: true };
+}
+
+const REPORTS_FILE = path.join(DATA_DIR, "reports.json");
 
 function readReports() {
   try {
@@ -3585,15 +3689,15 @@ function writeReports(obj) {
 
 /** 数据库维护：备份 / 恢复 / VACUUM / 导出全量 CSV */
 function dbBackup() {
-  fs.mkdirSync(path.join(ROOT, "backups"), { recursive: true });
-  const dest = path.join(ROOT, "backups", `traffic-${Date.now()}.db`);
+  fs.mkdirSync(path.join(DATA_DIR, "backups"), { recursive: true });
+  const dest = path.join(DATA_DIR, "backups", `traffic-${Date.now()}.db`);
   db.exec("VACUUM INTO '" + dest.replace(/'/g, "''") + "'");
   return { file: dest, size: fs.statSync(dest).size };
 }
 
 function dbVacuum() {
   db.exec("VACUUM");
-  return { ok: true, size: fs.statSync(DB_FILE).size };
+  return { ok: true, size: fs.statSync(RESOLVED_DB_FILE).size };
 }
 
 function exportCsv(table) {
@@ -3730,10 +3834,11 @@ function localUsage() {
 async function buildClashStatus() {
   const out = {
     online: state.online,
+    mode: IS_SERVER ? "server" : "",
+    localOnly: IS_SERVER,
     version: state.version,
     lastError: state.lastError,
-    pipe: pipeName,
-    mode: "",
+    pipe: IS_SERVER ? null : pipeName,
     tun: null,
     groups: state.groups,
     currentNode: state.node,
@@ -3742,6 +3847,7 @@ async function buildClashStatus() {
     proxyCount: 0,
     config: null,
   };
+  if (IS_SERVER) return out;
   const [cfgRes, proxyRes, ruleRes] = await Promise.allSettled([
     apiGet("/configs"),
     apiGet("/proxies"),
@@ -3779,6 +3885,18 @@ async function buildClashStatus() {
 }
 
 async function buildProxyDetail() {
+  if (IS_SERVER) {
+    const groups = (state.groups || []).map((g) => ({
+      name: g.name,
+      type: g.type || "Selector",
+      alive: state.online,
+      now: g.now || null,
+      all: g.all || null,
+      provider: "",
+      history: [],
+    }));
+    return { groups, nodes: [], nodeCount: 0, groupCount: groups.length, localOnly: true };
+  }
   const p = await apiGet("/proxies");
   const proxies = p.proxies || {};
   const groups = [];
@@ -3800,6 +3918,7 @@ async function buildProxyDetail() {
 }
 
 async function buildRuleDetail() {
+  if (IS_SERVER) return { rules: [], total: 0, localOnly: true };
   const r = await apiGet("/rules");
   const rules = (r.rules || []).map((x) => ({
     type: x.type,
@@ -3965,6 +4084,119 @@ function clearApiCache() {
   apiCache.clear();
 }
 
+function createSession(sid, ttlMs) {
+  const now = Date.now();
+  db.prepare("DELETE FROM sessions WHERE expires <= ?").run(now);
+  db.prepare("INSERT OR REPLACE INTO sessions (token, expires, pw) VALUES (?, ?, ?)").run(shaHex(sid), now + ttlMs, pwDigest);
+}
+
+function checkSession(sid) {
+  if (!PASSWORD) return true;
+  if (!sid) return false;
+  const row = db.prepare("SELECT expires, pw FROM sessions WHERE token = ?").get(shaHex(sid));
+  if (!row) return false;
+  if (row.expires <= Date.now() || row.pw !== pwDigest) {
+    db.prepare("DELETE FROM sessions WHERE token = ?").run(shaHex(sid));
+    return false;
+  }
+  return true;
+}
+
+function ingestSnapshot(body) {
+  const ts = Number(body.ts) || Date.now();
+  state.online = Boolean(body.online);
+  if (body.version) state.version = String(body.version);
+  state.lastPoll = ts;
+  state.lastError = body.lastError || null;
+  if (body.node !== undefined) state.node = String(body.node || "");
+  if (Array.isArray(body.groups)) state.groups = body.groups;
+  if (Array.isArray(body.conns)) state.conns = body.conns;
+  state.kernelUp = Number(body.kernelUp) || 0;
+  state.kernelDown = Number(body.kernelDown) || 0;
+  state.pollCount += 1;
+  rate.up = Number(body.upRate) || 0;
+  rate.down = Number(body.downRate) || 0;
+  if (body.session && typeof body.session === "object") {
+    session.ledgerUp = Number(body.session.ledgerUp) || 0;
+    session.ledgerDown = Number(body.session.ledgerDown) || 0;
+    session.kernelUp = Number(body.session.kernelUp) || 0;
+    session.kernelDown = Number(body.session.kernelDown) || 0;
+  }
+
+  db.exec("BEGIN");
+  try {
+    if (Array.isArray(body.trafficDaily)) {
+      const stSyncDaily = db.prepare(`
+        INSERT INTO traffic_daily (day, proc, host, proxy, rule, rule_payload, network, up, down, hits, first_seen, last_seen)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(day, proc, host, proxy) DO UPDATE SET
+          up = MAX(up, excluded.up),
+          down = MAX(down, excluded.down),
+          hits = MAX(hits, excluded.hits),
+          last_seen = MAX(COALESCE(last_seen, 0), COALESCE(excluded.last_seen, 0)),
+          rule = COALESCE(excluded.rule, rule),
+          rule_payload = COALESCE(excluded.rule_payload, rule_payload),
+          network = COALESCE(excluded.network, network)
+      `);
+      for (const r of body.trafficDaily) {
+        if (!r || !r.day || !r.host) continue;
+        stSyncDaily.run(
+          String(r.day), String(r.proc || ""), String(r.host), String(r.proxy || ""),
+          r.rule || "", r.rule_payload || "", r.network || "",
+          Number(r.up) || 0, Number(r.down) || 0, Number(r.hits) || 0,
+          Number(r.first_seen) || ts, Number(r.last_seen) || ts,
+        );
+      }
+    }
+    if (Array.isArray(body.timeline)) {
+      const stSyncTl = db.prepare(`
+        INSERT INTO timeline (minute, up, down) VALUES (?, ?, ?)
+        ON CONFLICT(minute) DO UPDATE SET up = MAX(up, excluded.up), down = MAX(down, excluded.down)
+      `);
+      for (const t of body.timeline) {
+        if (!t || !Number.isFinite(Number(t.minute))) continue;
+        stSyncTl.run(Number(t.minute), Number(t.up) || 0, Number(t.down) || 0);
+      }
+    }
+    if (Array.isArray(body.kernelDays)) {
+      const stSyncKd = db.prepare(`
+        INSERT INTO kernel_day (day, up, down) VALUES (?, ?, ?)
+        ON CONFLICT(day) DO UPDATE SET up = MAX(up, excluded.up), down = MAX(down, excluded.down)
+      `);
+      for (const k of body.kernelDays) {
+        if (!k || !k.day) continue;
+        stSyncKd.run(String(k.day), Number(k.up) || 0, Number(k.down) || 0);
+      }
+    }
+    if (Array.isArray(body.connLog)) {
+      for (const c of body.connLog) {
+        if (!c || !c.id || !c.day) continue;
+        stUpsertConnLog.run(
+          String(c.id), String(c.day), c.proc || "", c.proc_path || "", c.host || "",
+          c.dest_ip || "", String(c.dest_port || ""), c.network || "", c.type || "",
+          c.proxy || "", c.chains || "", c.rule || "", c.rule_payload || "",
+          Number(c.start) || 0, Number(c.first_seen) || ts, Number(c.last_seen) || ts,
+          Number(c.up) || 0, Number(c.down) || 0,
+        );
+      }
+    }
+    if (Array.isArray(body.events)) {
+      const maxTsRow = db.prepare("SELECT COALESCE(MAX(ts), 0) AS m FROM events").get();
+      const maxTs = Number(maxTsRow?.m || 0);
+      for (const ev of body.events) {
+        if (!ev || !ev.ts || ev.ts <= maxTs) continue;
+        stInsertEvent.run(Number(ev.ts), String(ev.kind || "system"), String(ev.message || ""), ev.detail || null);
+      }
+    }
+    db.exec("COMMIT");
+  } catch (e) {
+    try { db.exec("ROLLBACK"); } catch { /* ignore */ }
+    throw e;
+  }
+  clearApiCache();
+  return { ok: true, ts };
+}
+
 const server = http.createServer(async (req, res) => {
   try {
     let url;
@@ -3972,6 +4204,55 @@ const server = http.createServer(async (req, res) => {
       url = new URL(req.url || "/", "http://localhost");
     } catch {
       return json(res, 400, { error: "无效的请求地址" });
+    }
+
+    if (IS_SERVER) {
+      if (url.pathname === "/api/ingest" && req.method === "POST") {
+        if (!INGEST_TOKEN) return json(res, 503, { error: "TRAFFIC_INGEST_TOKEN 未配置" });
+        const auth = req.headers.authorization || "";
+        if (!crypto.timingSafeEqual(shaBuf(auth), shaBuf("Bearer " + INGEST_TOKEN))) {
+          return json(res, 401, { error: "Unauthorized" });
+        }
+        try {
+          const body = await readJsonBody(req, 8 * 1024 * 1024);
+          return json(res, 200, ingestSnapshot(body));
+        } catch (e) {
+          return json(res, e.statusCode || 500, { error: e.message });
+        }
+      }
+
+      const sid = (req.headers.cookie || "").match(/(?:^|;\s*)traffic_sid=([0-9a-f]+)/)?.[1] || "";
+      if (url.pathname === "/api/login" && req.method === "POST") {
+        try {
+          const body = await readJsonBody(req);
+          if (PASSWORD && (typeof body.password !== "string" || !crypto.timingSafeEqual(shaBuf(PASSWORD), shaBuf(body.password)))) {
+            return json(res, 401, { error: "管理密码不正确" });
+          }
+          const remember = body.remember !== false;
+          const ttl = remember ? 30 * 86400000 : 12 * 3600000;
+          const newSid = crypto.randomBytes(32).toString("hex");
+          createSession(newSid, ttl);
+          res.setHeader("Set-Cookie", `traffic_sid=${newSid}; HttpOnly; SameSite=Strict; Path=/` + (remember ? `; Max-Age=${Math.floor(ttl / 1000)}` : ""));
+          return json(res, 200, { ok: true });
+        } catch (e) {
+          return json(res, e.statusCode || 500, { error: e.message });
+        }
+      }
+      if (url.pathname === "/api/logout" && req.method === "POST") {
+        if (sid) db.prepare("DELETE FROM sessions WHERE token = ?").run(shaHex(sid));
+        res.setHeader("Set-Cookie", "traffic_sid=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0");
+        return json(res, 200, { ok: true });
+      }
+      if (url.pathname === "/api/auth" && req.method === "GET") {
+        return json(res, 200, { authenticated: checkSession(sid) || fromHanami(req), mode: "server", requirePassword: Boolean(PASSWORD) });
+      }
+      if (url.pathname.startsWith("/api/") && !checkSession(sid) && !fromHanami(req)) {
+        return json(res, 401, { error: "请先登录", mode: "server" });
+      }
+    }
+
+    if (IS_SERVER && url.pathname.startsWith("/api/capture/")) {
+      return json(res, 400, { error: "内容抓包仅在本地客户端可用", localOnly: true });
     }
 
     if (url.pathname === "/api/data") {
@@ -4267,7 +4548,9 @@ const server = http.createServer(async (req, res) => {
         const body = await readJsonBody(req);
         const hosts = Array.isArray(body.hosts) ? body.hosts : [];
         const action = ["proxy", "direct", "reject"].includes(body.action) ? body.action : "proxy";
-        const rules = captureRulesFromHosts(hosts, action);
+        const baseCfg = fs.readFileSync(RUNTIME_CFG, "utf8");
+        const proxyTarget = pickProxiedGroup(baseCfg) || "PROXY";
+        const rules = captureRulesFromHosts(hosts, action, proxyTarget);
         const applied = [];
         const failed = [];
         for (const rule of rules) {
@@ -4393,15 +4676,17 @@ const server = http.createServer(async (req, res) => {
 
     /* ── 添加 / 删除分流规则：改运行配置后让内核热重载 ── */
     if (url.pathname === "/api/clash/rules" && req.method === "POST") {
+      if (IS_SERVER) return json(res, 400, { error: "内核控制仅在本地客户端可用", localOnly: true });
       try {
         const obj = await readJsonBody(req);
         const action = String(obj.action || "");
         if (action !== "add" && action !== "delete") {
           return json(res, 400, { error: "action 只能是 add 或 delete" });
         }
+        const position = obj.position === "before-match" ? "before-match" : "top";
         const rule = validateRuleText(obj.rule, action);
         const old = fs.readFileSync(RUNTIME_CFG, "utf8");
-        const next = modifyRulesYaml(old, action, rule);
+        const next = modifyRulesYaml(old, action, rule, { position });
         if (next === old) return json(res, 400, { error: "规则没有变化" });
         try { fs.writeFileSync(RUNTIME_CFG + ".bak-traffic", old, "utf8"); } catch { /* 备份失败不阻断 */ }
         fs.writeFileSync(RUNTIME_CFG + ".tmp", next, "utf8");
@@ -4423,6 +4708,7 @@ const server = http.createServer(async (req, res) => {
 
     /* ── 节点测速（GET /api/clash/delay?name= 或 ?group=） ── */
     if (url.pathname === "/api/clash/delay") {
+      if (IS_SERVER) return json(res, 400, { error: "内核控制仅在本地客户端可用", localOnly: true });
       const name = url.searchParams.get("name") || "";
       const group = url.searchParams.get("group") || "";
       const timeout = url.searchParams.get("timeout");
@@ -4440,6 +4726,7 @@ const server = http.createServer(async (req, res) => {
      * 「全部测速」会同时覆盖多个代理组，组间节点大量重复；
      * 统一在服务端去重后一次并发跑完，避免前端逐个组排队。 */
     if (url.pathname === "/api/clash/delay-batch" && req.method === "POST") {
+      if (IS_SERVER) return json(res, 400, { error: "内核控制仅在本地客户端可用", localOnly: true });
       try {
         const body = await readJsonBody(req, 256 * 1024);
         const names = Array.isArray(body.names) ? body.names : [];
@@ -4453,6 +4740,7 @@ const server = http.createServer(async (req, res) => {
 
     /* ── 切换代理组节点 ── */
     if (url.pathname === "/api/clash/select" && req.method === "POST") {
+      if (IS_SERVER) return json(res, 400, { error: "内核控制仅在本地客户端可用", localOnly: true });
       try {
         const obj = await readJsonBody(req);
         const group = String(obj.group || "").trim();
@@ -4466,6 +4754,7 @@ const server = http.createServer(async (req, res) => {
 
     /* ── 断开连接（单条 id 或全部） ── */
     if (url.pathname === "/api/clash/close" && req.method === "POST") {
+      if (IS_SERVER) return json(res, 400, { error: "内核控制仅在本地客户端可用", localOnly: true });
       try {
         const obj = await readJsonBody(req);
         const id = String(obj.id || "").trim();
@@ -4565,7 +4854,7 @@ const server = http.createServer(async (req, res) => {
     }
     if (url.pathname === "/api/db/backups" && req.method === "GET") {
       try {
-        const dir = path.join(ROOT, "backups");
+        const dir = path.join(DATA_DIR, "backups");
         const files = fs.existsSync(dir)
           ? fs.readdirSync(dir).filter((f) => /^traffic-\d+\.db$/.test(f))
             .map((f) => ({ file: f, size: fs.statSync(path.join(dir, f)).size, mtime: fs.statSync(path.join(dir, f)).mtimeMs }))
@@ -4581,7 +4870,7 @@ const server = http.createServer(async (req, res) => {
         const obj = await readJsonBody(req);
         const file = path.basename(String(obj.file || ""));
         if (!/^traffic-\d+\.db$/.test(file)) return json(res, 400, { error: "无效的备份文件名" });
-        const src = path.join(ROOT, "backups", file);
+        const src = path.join(DATA_DIR, "backups", file);
         if (!fs.existsSync(src)) return json(res, 404, { error: "备份文件不存在" });
         // 先备份当前库，再用 ATTACH 逐表覆盖（不关闭主连接，避免 prepare 缓存失效）
         dbBackup();
@@ -4611,6 +4900,7 @@ const server = http.createServer(async (req, res) => {
 
     /* ── 配置文件浏览 ── */
     if (url.pathname === "/api/clash/files") {
+      if (IS_SERVER) return json(res, 200, { dir: "", files: [], current: "", localOnly: true });
       try {
         return json(res, 200, { dir: CLASH_DIR, files: listClashFiles(), current: currentProfile() });
       } catch (e) {
@@ -4619,6 +4909,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (url.pathname === "/api/clash/file") {
+      if (IS_SERVER) return json(res, 400, { error: "配置文件查看仅在本地客户端可用", localOnly: true });
       const key = url.searchParams.get("key") || "";
       const f = resolveClashFile(key);
       if (!f) return json(res, 404, { error: "未知配置文件" });
@@ -4833,37 +5124,42 @@ const server = http.createServer(async (req, res) => {
 /* ══════════════════════════ 启动 ══════════════════════════ */
 
 (async function main() {
-  installExitHooks();
-  pipeName = discoverPipe();
-  // 上次抓包异常退出可能把系统代理留在 mitmproxy 上，启动时先恢复
-  try {
-    if (fs.existsSync(PROXY_BACKUP_FILE)) {
-      await disableSystemProxy();
-      console.log("已恢复抓包前的系统代理设置");
-    }
-  } catch { /* ignore */ }
-  if (pipeName) {
+  if (!IS_SERVER) {
+    installExitHooks();
+    pipeName = discoverPipe();
+    // 上次抓包异常退出可能把系统代理留在 mitmproxy 上，启动时先恢复
     try {
-      const v = await apiGet("/version");
-      state.version = v.version || "";
+      if (fs.existsSync(PROXY_BACKUP_FILE)) {
+        await disableSystemProxy();
+        console.log("已恢复抓包前的系统代理设置");
+      }
     } catch { /* ignore */ }
+    if (pipeName) {
+      try {
+        const v = await apiGet("/version");
+        state.version = v.version || "";
+      } catch { /* ignore */ }
+    }
+    logEvent("system", `流量转发台启动（内核 ${state.version || "未知"}）`);
+    await refreshNodes();
+    // 先恢复上次的连接基线，再开始轮询；否则重启后会把长连接的历史字节重记一遍
+    const restored = loadSeen();
+    if (restored) console.log(`已恢复 ${restored} 条连接基线`);
+    await poll();
+    setInterval(poll, POLL_MS);
+  } else {
+    logEvent("system", "流量转发台服务端启动（接收客户端推送）");
   }
-  logEvent("system", `流量转发台启动（内核 ${state.version || "未知"}）`);
-  await refreshNodes();
-  // 先恢复上次的连接基线，再开始轮询；否则重启后会把长连接的历史字节重记一遍
-  const restored = loadSeen();
-  if (restored) console.log(`已恢复 ${restored} 条连接基线`);
-  await poll();
-  setInterval(poll, POLL_MS);
 
   // 保留策略独立兜底：即使内核长期离线、poll 不再清理，也每小时执行一次过期数据清理
   try { pruneRetention(); } catch { /* ignore */ }
   setInterval(() => { try { pruneRetention(); } catch { /* ignore */ } }, 60 * 60 * 1000).unref();
 
-  // 定时报告：按配置的小时每天推送一次（webhook/telegram/bark）
+  // 定时报告：服务端始终运行；客户端在已配置 serverUrl 时交由服务端统一托管，避免重复发送
   let lastReportDay = "";
   setInterval(() => {
     try {
+      if (!IS_SERVER && readHanamiCfg().serverUrl) return;
       const cfg = readReports();
       if (!cfg.enabled || !cfg.targets.length) return;
       const now = new Date();
@@ -4874,29 +5170,54 @@ const server = http.createServer(async (req, res) => {
     } catch { /* ignore */ }
   }, 5 * 60 * 1000).unref();
 
-  // Hanami 定时上报：仅推送 Clash 代理流量快照
-  let lastHanamiPush = 0;
-  setTimeout(() => {
-    const cfg = readHanamiCfg();
-    if (cfg.enabled && cfg.url && cfg.token) {
-      lastHanamiPush = Date.now();
-      pushToHanami().catch((e) => console.error("Hanami 上报失败：", e.message));
-    }
-  }, 3000).unref();
-  setInterval(() => {
-    try {
+  if (IS_SERVER) {
+    // 服务端自动执行 iKuuu 每日签到（每 30 分钟检查一次当天是否已签）
+    setTimeout(() => {
+      const cfg = readCheckin();
+      if (cfg.cookie) doIkuuuCheckin(false).catch(() => {});
+    }, 10000).unref();
+    setInterval(() => {
+      try {
+        const cfg = readCheckin();
+        if (cfg.cookie) doIkuuuCheckin(false).catch(() => {});
+      } catch { /* ignore */ }
+    }, 30 * 60 * 1000).unref();
+  } else {
+    // Hanami 定时上报 + 服务端实时同步
+    let lastHanamiPush = 0;
+    let lastServerPush = 0;
+    setTimeout(() => {
       const cfg = readHanamiCfg();
-      if (!cfg.enabled || !cfg.url || !cfg.token) return;
-      const now = Date.now();
-      if (now - lastHanamiPush < cfg.interval * 1000) return;
-      lastHanamiPush = now;
-      pushToHanami().catch((e) => console.error("Hanami 上报失败：", e.message));
-    } catch { /* ignore */ }
-  }, 5000).unref();
+      if (cfg.enabled && cfg.url && cfg.token) {
+        lastHanamiPush = Date.now();
+        pushToHanami().catch((e) => console.error("Hanami 上报失败：", e.message));
+      }
+      if (cfg.serverUrl && cfg.serverToken) {
+        lastServerPush = Date.now();
+        pushToServer(cfg).catch((e) => console.error("服务端同步失败：", e.message));
+      }
+    }, 3000).unref();
+    setInterval(() => {
+      try {
+        const cfg = readHanamiCfg();
+        const now = Date.now();
+        if (cfg.enabled && cfg.url && cfg.token && now - lastHanamiPush >= cfg.interval * 1000) {
+          lastHanamiPush = now;
+          pushToHanami().catch((e) => console.error("Hanami 上报失败：", e.message));
+        }
+        if (cfg.serverUrl && cfg.serverToken && now - lastServerPush >= 10000) {
+          lastServerPush = now;
+          pushToServer(cfg).catch((e) => console.error("服务端同步失败：", e.message));
+        }
+      } catch { /* ignore */ }
+    }, 5000).unref();
+  }
 
-  server.listen(PORT, "127.0.0.1", () => {
-    console.log(`流量转发台 → http://127.0.0.1:${PORT}`);
-    console.log(`内核管道: ${pipeName || "未找到"}`);
-    console.log(`内核版本: ${state.version || "未知"}`);
+  server.listen(PORT, HOST, () => {
+    console.log(`流量转发台${IS_SERVER ? " (Server)" : ""} → http://${HOST}:${PORT}`);
+    if (!IS_SERVER) {
+      console.log(`内核管道: ${pipeName || "未找到"}`);
+      console.log(`内核版本: ${state.version || "未知"}`);
+    }
   });
 })();

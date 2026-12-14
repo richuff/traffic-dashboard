@@ -525,11 +525,11 @@ export default function CapturePage({ active }) {
       </Modal>
 
       <Modal open={rulesDlg.open} title="从域名生成 Clash 规则" onClose={() => setRulesDlg((r) => ({ ...r, open: false }))} width="520px">
-        <p className="dim">每行一个域名，将生成 <code>DOMAIN,域名,{rulesDlg.action === "proxy" ? "PROXY" : rulesDlg.action === "direct" ? "DIRECT" : "REJECT"}</code> 规则并写入当前 profile 热重载。</p>
+        <p className="dim">每行一个域名，将生成 <code>DOMAIN,域名,{rulesDlg.action === "proxy" ? "默认代理组" : rulesDlg.action === "direct" ? "DIRECT" : "REJECT"}</code> 规则并写入当前 profile 热重载。</p>
         <textarea className="capture-textarea" rows={10} value={rulesDlg.hosts} onChange={(e) => setRulesDlg((r) => ({ ...r, hosts: e.target.value }))} />
         <div className="capture-detail-actions">
           <Select options={[
-            { value: "proxy", label: "走代理 PROXY" },
+            { value: "proxy", label: "走代理（默认代理组）" },
             { value: "direct", label: "直连 DIRECT" },
             { value: "reject", label: "拒绝 REJECT" },
           ]} value={rulesDlg.action} onChange={(v) => setRulesDlg((r) => ({ ...r, action: v }))} />

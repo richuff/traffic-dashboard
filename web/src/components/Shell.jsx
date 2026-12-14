@@ -54,6 +54,7 @@ export const Topbar = memo(function Topbar({ theme, applyTheme, data, offline })
 
         <div className="topbar-meta" id="topbar-meta">
           <Badge label={label} variant={variant} dotStatus={dotStatus} title={title} />
+          {data?.mode === "server" ? <Badge label="服务端模式" variant="brand" /> : null}
           <span className="badge-with-icon">
             <Icon name="cpu" size={12} />
             <Badge label={s.version ? "mihomo " + s.version : "—"} />
@@ -74,6 +75,7 @@ export const Topbar = memo(function Topbar({ theme, applyTheme, data, offline })
 
 export const SideNav = memo(function SideNav({ data, offline, tab, navigate }) {
   const s = (data && data.status) || {};
+  const isServer = data?.mode === "server";
   const clashBadge = !offline && !s.online;
   return (
         <aside className="sidenav" id="sidenav" aria-label="主导航">
@@ -81,7 +83,7 @@ export const SideNav = memo(function SideNav({ data, offline, tab, navigate }) {
             {NAV_GROUPS.map((grp) => (
               <div className="nav-group" key={grp.title}>
                 <div className="nav-group-title">{grp.title}</div>
-                {grp.items.map((item) => {
+                {grp.items.filter((item) => !(isServer && item.value === "capture")).map((item) => {
                   const active = item.value === tab;
                   return (
                     <button

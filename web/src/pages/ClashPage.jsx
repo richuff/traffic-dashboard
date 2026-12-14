@@ -735,11 +735,20 @@ function BudgetDrawer({ initial, onClose, onSaved }) {
 
 /* ── 抽屉：添加规则 ───────────────────────────────────────── */
 
+function normalizeDomainPayload(raw) {
+  let s = String(raw || "").trim();
+  if (/^[a-z]+:\/\//i.test(s) || s.includes("/")) {
+    s = s.replace(/^[a-z]+:\/\//i, "").replace(/[/?#].*$/, "").replace(/:\d+$/, "");
+  }
+  return s.replace(/\.+$/, "").trim();
+}
+
 function AddRuleDrawer({ groups, onClose, onSaved }) {
   const [type, setType] = useState("DOMAIN-SUFFIX");
   const [payload, setPayload] = useState("");
   const [target, setTarget] = useState("DIRECT");
   const [noResolve, setNoResolve] = useState(false);
+  const [insertTop, setInsertTop] = useState(true);
   const [saving, setSaving] = useState(false);
 
   const targetOptions = useMemo(() => {
@@ -753,15 +762,18 @@ function AddRuleDrawer({ groups, onClose, onSaved }) {
     ];
   }, [groups]);
 
+  const isDomainType = /^(DOMAIN|DOMAIN-SUFFIX|DOMAIN-KEYWORD)$/.test(type);
+
   const save = async () => {
-    const p = payload.trim();
+    let p = payload.trim();
+    if (isDomainType) p = normalizeDomainPayload(p);
     if (!p || !target) { toast.warning("请填写匹配内容并选择出口"); return; }
     let rule = `${type},${p},${target}`;
     if (noResolve && /^(IP-CIDR|IP-CIDR6|GEOIP)$/.test(type)) rule += ",no-resolve";
     setSaving(true);
     try {
-      await saveRuleApi({ action: "add", rule });
-      toast.success("规则已添加并生效");
+      await saveRuleApi({ action: "add", rule, position: insertTop ? "top" : "before-match" });
+      toast.success(`规则已添加并生效：${rule}`);
       onSaved();
       onClose();
     } catch (e) {
@@ -778,17 +790,33 @@ function AddRuleDrawer({ groups, onClose, onSaved }) {
       </label>
       <label className="rule-field">
         <span>匹配内容</span>
-        <input className="clash-search" value={payload} placeholder="example.com / 10.0.0.0/8 / chrome.exe" autoComplete="off" onChange={(e) => setPayload(e.target.value)} />
+        <input
+          className="clash-search"
+          value={payload}
+          placeholder="richuff.top / 10.0.0.0/8 / chrome.exe"
+          autoComplete="off"
+          onChange={(e) => setPayload(e.target.value)}
+          onBlur={() => {
+            if (isDomainType && payload.trim()) {
+              const cleaned = normalizeDomainPayload(payload);
+              if (cleaned && cleaned !== payload.trim()) setPayload(cleaned);
+            }
+          }}
+        />
       </label>
       <label className="rule-field">
         <span>出口</span>
         <Select options={targetOptions} value={target} fullWidth className="rule-select" placeholder="选择出口" searchPlaceholder="搜索代理组…" onChange={setTarget} />
       </label>
       <label className="rule-check">
+        <input type="checkbox" checked={insertTop} onChange={(e) => setInsertTop(e.target.checked)} />
+        优先插入规则最前（不被 PROCESS-NAME 进程规则覆盖）
+      </label>
+      <label className="rule-check">
         <input type="checkbox" checked={noResolve} onChange={(e) => setNoResolve(e.target.checked)} />
         跳过 DNS 解析（no-resolve，仅 IP-CIDR / GEOIP 有效）
       </label>
-      <p className="cover-note">规则会插入到 MATCH 之前，保存后内核立即热重载；Clash Verge 重新应用配置后可能被覆盖。</p>
+      <p className="cover-note">域名类规则会自动剥离 http(s):// 与路径，保存后内核立即热重载；Clash Verge 重新应用配置后可能被覆盖。</p>
       <div className="rule-form__actions">
         <Button label={saving ? "保存中…" : "添加并生效"} disabled={saving} onClick={save} />
       </div>
@@ -1341,6 +1369,11 @@ export default function ClashPage({ active, store }) {
         </div>
 
         <div className="rui-card__body panel-body clash-body">
+          {store?.data?.mode === "server" && view !== "quota" ? (
+            <div className="cover-note" style={{ marginBottom: 12 }}>
+              当前为服务端模式，仅展示客户端上报的节点状态；节点测速、切换、分流规则编辑与配置文件浏览请在本地桌面客户端操作。「流量余额」中的订阅查询、iKuuu 每日签到与预算限额可在服务端直接管理。
+            </div>
+          ) : null}
           {showError ? (
             <ErrorBox message={error} onRetry={reload} />
           ) : showLoading ? (

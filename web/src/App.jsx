@@ -7,6 +7,7 @@ import HostsPage from "./pages/HostsPage.jsx";
 import RoutesPage from "./pages/RoutesPage.jsx";
 import RecordsPage from "./pages/RecordsPage.jsx";
 import InspectDrawer from "./components/InspectDrawer.jsx";
+import { loginApi } from "./api.js";
 import { useTrafficStore, TABS } from "./store.js";
 
 /* 重型低频页面按需懒加载，显著减小首屏 JS 体积 */
@@ -35,8 +36,35 @@ export default function App() {
   const storeRef = useRef(store);
   storeRef.current = store;
 
-  const { tab, theme, data, offline } = store;
+  const { tab, theme, data, offline, authRequired } = store;
+  const isServer = data?.mode === "server";
   const [visited, setVisited] = useState(() => new Set([tab]));
+  const [loginPwd, setLoginPwd] = useState("");
+  const [loginRemember, setLoginRemember] = useState(true);
+  const [loginBusy, setLoginBusy] = useState(false);
+  const [loginErr, setLoginErr] = useState("");
+
+  useEffect(() => {
+    if (isServer && tab === "capture") {
+      store.navigate("chain", { updateHash: true });
+    }
+  }, [isServer, tab, store]);
+
+  const handleLogin = async (e) => {
+    e.preventDefault();
+    setLoginBusy(true);
+    setLoginErr("");
+    try {
+      await loginApi(loginPwd, loginRemember);
+      setLoginPwd("");
+      store.setAuthRequired(false);
+      store.refresh({ priority: true });
+    } catch (err) {
+      setLoginErr(err.message || "登录失败");
+    } finally {
+      setLoginBusy(false);
+    }
+  };
 
   useEffect(() => {
     setVisited((prev) => {
@@ -89,6 +117,42 @@ export default function App() {
     return () => document.removeEventListener("keydown", onKey);
   }, []);
 
+  if (authRequired) {
+    return (
+      <>
+        <Topbar theme={theme} applyTheme={store.applyTheme} data={data} offline={false} />
+        <main className="main-col" style={{ maxWidth: 420, margin: "72px auto", padding: "0 16px" }}>
+          <form className="rui-card panel" onSubmit={handleLogin}>
+            <div className="rui-card__header panel-head">
+              <div>
+                <h2 className="rui-card__title">Traffic Server 登录</h2>
+                <p className="panel-desc">请输入管理密码以查看流量台账与执行管理操作。</p>
+              </div>
+            </div>
+            <div className="rui-card__body panel-body" style={{ display: "grid", gap: 12 }}>
+              <input
+                type="password"
+                className="rui-input"
+                placeholder="输入管理密码"
+                value={loginPwd}
+                onChange={(e) => setLoginPwd(e.target.value)}
+                autoFocus
+              />
+              <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13 }}>
+                <input type="checkbox" checked={loginRemember} onChange={(e) => setLoginRemember(e.target.checked)} />
+                记住登录状态（30 天）
+              </label>
+              {loginErr ? <div style={{ color: "var(--rui-danger, #dc2626)", fontSize: 13 }}>{loginErr}</div> : null}
+              <button type="submit" className="rui-btn rui-btn--primary" disabled={loginBusy || !loginPwd}>
+                {loginBusy ? "登录中…" : "登录"}
+              </button>
+            </div>
+          </form>
+        </main>
+      </>
+    );
+  }
+
   return (
     <>
       <Topbar theme={theme} applyTheme={store.applyTheme} data={data} offline={offline} />
@@ -131,7 +195,7 @@ export default function App() {
               </Suspense>
             </TabSlot>
           ) : null}
-          {visited.has("capture") ? (
+          {!isServer && visited.has("capture") ? (
             <TabSlot active={tab === "capture"}>
               <Suspense fallback={LazyFallback}>
                 <CapturePage active={tab === "capture"} store={store} />

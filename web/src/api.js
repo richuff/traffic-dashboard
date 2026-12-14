@@ -38,7 +38,11 @@ export async function requestJson(slot, url, { priority = false, method = "GET",
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       throw new Error("响应 JSON 解析失败");
     }
-    if (!r.ok) throw new Error((j && j.error) || `HTTP ${r.status}`);
+    if (!r.ok) {
+      const err = new Error((j && j.error) || `HTTP ${r.status}`);
+      err.status = r.status;
+      throw err;
+    }
     if (ac.signal.aborted) return { aborted: true, data: null };
     return { aborted: false, skipped: false, data: j };
   } finally {
@@ -254,4 +258,12 @@ export function dbRestoreApi(file) {
 
 export function fetchDbBackupsApi() {
   return requestJson("db-backups", "/api/db/backups", { priority: true });
+}
+
+export function loginApi(password, remember = true) {
+  return requestJson("auth-login", "/api/login", { priority: true, method: "POST", body: { password, remember } });
+}
+
+export function logoutApi() {
+  return requestJson("auth-logout", "/api/logout", { priority: true, method: "POST", body: {} });
 }

@@ -111,6 +111,7 @@ export function useTrafficStore() {
 
   const [data, setData] = useState(null);
   const [offline, setOffline] = useState(false);
+  const [authRequired, setAuthRequired] = useState(false);
   const [stats, setStats] = useState(null);
   const [statsStatus, setStatsStatus] = useState({ loading: false, error: "" });
   const [records, setRecords] = useState([]);
@@ -158,8 +159,14 @@ export function useTrafficStore() {
         setData(d);
       }
       setOffline(false);
+      setAuthRequired(false);
     } catch (e) {
       if (isAbortError(e)) return;
+      if (e && e.status === 401) {
+        setAuthRequired(true);
+        setOffline(false);
+        return;
+      }
       setOffline(true);
     }
   }, []);
@@ -328,7 +335,7 @@ export function useTrafficStore() {
   return {
     theme, tab, q, exit, rule, day, filter,
     sortProcs, sortHosts, statsRange, clashView,
-    data, offline, stats, statsStatus, records, recordsStatus,
+    data, offline, authRequired, setAuthRequired, stats, statsStatus, records, recordsStatus,
     applyTheme,
     navigate,
     setFilters,

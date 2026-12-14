@@ -53,7 +53,8 @@ function newTarget() {
   };
 }
 
-export default function ManagePage({ active }) {
+export default function ManagePage({ active, store }) {
+  const hasServerSync = Boolean(store?.data?.hasServerSync);
   const [cfg, setCfg] = useState(EMPTY_CFG);
   const [cfgLoading, setCfgLoading] = useState(true);
   const [reportBusy, setReportBusy] = useState(false);
@@ -172,7 +173,11 @@ export default function ManagePage({ active }) {
           <div className="manage-section__head">
             <div className="manage-section__title-wrap">
               <h3 className="manage-section__title">定时报告推送</h3>
-              <p className="manage-section__desc">按日/月周期汇总流量总量、Top 进程与域名及出口分布，自动推送到指定通道。</p>
+              <p className="manage-section__desc">
+                {hasServerSync
+                  ? "已连接服务端，定时报告推送已由服务端统一托管执行（本机不再重复自动发送）。"
+                  : "按日/月周期汇总流量总量、Top 进程与域名及出口分布，自动推送到指定通道。"}
+              </p>
             </div>
             <div className="rui-switch manage-switch-wrap">
               <button
