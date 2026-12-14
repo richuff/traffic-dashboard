@@ -1,13 +1,13 @@
 import { buildPieGeometry, formatCompactNumber, formatPercent } from '../../core/chart.js';
 import { bindChartInteraction } from '../../core/chartInteraction.js';
 import { createChartEmpty, createChartLegend, createChartRoot, renderPieSvg, } from './chartShared.js';
-export function createPieChart({ data, width = height, height = 280, donut = false, innerRadius = 0.62, showLegend = true, showPercent = true, centerLabel = '', centerValue = '', ariaLabel = '饼图', className = '', }) {
+export function createPieChart({ data, height = 180, donut = false, innerRadius = 0.62, showLegend = true, showPercent = true, centerLabel = '', centerValue = '', ariaLabel = '饼图', className = '', }) {
     const root = createChartRoot(className, 'pie');
     if (data.length === 0) {
         root.appendChild(createChartEmpty());
         return { el: root, destroy: () => root.remove() };
     }
-    const geometry = buildPieGeometry(data, { width, height, donut, innerRadius });
+    const geometry = buildPieGeometry(data, { width: height, height, donut, innerRadius });
     const canvas = document.createElement('div');
     canvas.className = 'rui-chart__canvas';
     canvas.appendChild(renderPieSvg(geometry, ariaLabel, { centerLabel, centerValue }));

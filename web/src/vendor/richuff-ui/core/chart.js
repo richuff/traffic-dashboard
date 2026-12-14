@@ -66,10 +66,10 @@ export function niceScale(minValue, maxValue, count = 4) {
     }
     return { min: niceMin, max: niceMax, step, ticks };
 }
-const PAD_TOP = 18;
+const PAD_TOP = 16;
 const PAD_RIGHT = 18;
-const PAD_BOTTOM = 34;
-const PAD_LEFT = 50;
+const PAD_BOTTOM = 30;
+const PAD_LEFT = 54;
 function straightPath(points) {
     if (points.length === 0)
         return '';
@@ -78,25 +78,81 @@ function straightPath(points) {
         .join(' ');
 }
 function smoothPath(points) {
-    if (points.length === 0)
+    const n = points.length;
+    if (n === 0)
         return '';
     const first = points[0];
     if (!first)
         return '';
-    if (points.length === 1)
+    if (n === 1)
         return `M ${first.x.toFixed(2)} ${first.y.toFixed(2)}`;
-    let path = `M ${first.x.toFixed(2)} ${first.y.toFixed(2)}`;
-    for (let i = 0; i < points.length - 1; i += 1) {
-        const p0 = points[i - 1] ?? points[i];
+    if (n === 2) {
+        const second = points[1];
+        if (!second)
+            return `M ${first.x.toFixed(2)} ${first.y.toFixed(2)}`;
+        return `M ${first.x.toFixed(2)} ${first.y.toFixed(2)} L ${second.x.toFixed(2)} ${second.y.toFixed(2)}`;
+    }
+    // Fritsch-Carlson 单调三次样条：保持曲线平滑同时避免在 0 基线或极值处向下/向上过冲
+    const dx = [];
+    const slopes = [];
+    for (let i = 0; i < n - 1; i += 1) {
         const p1 = points[i];
         const p2 = points[i + 1];
-        const p3 = points[i + 2] ?? p2;
-        if (!p0 || !p1 || !p2 || !p3)
+        if (!p1 || !p2) {
+            dx.push(0);
+            slopes.push(0);
             continue;
-        const cp1x = p1.x + (p2.x - p0.x) / 6;
-        const cp1y = p1.y + (p2.y - p0.y) / 6;
-        const cp2x = p2.x - (p3.x - p1.x) / 6;
-        const cp2y = p2.y - (p3.y - p1.y) / 6;
+        }
+        const h = p2.x - p1.x;
+        dx.push(h);
+        slopes.push(h !== 0 ? (p2.y - p1.y) / h : 0);
+    }
+    const tangents = new Array(n).fill(0);
+    tangents[0] = slopes[0] ?? 0;
+    tangents[n - 1] = slopes[n - 2] ?? 0;
+    for (let i = 1; i < n - 1; i += 1) {
+        const sPrev = slopes[i - 1] ?? 0;
+        const sNext = slopes[i] ?? 0;
+        if (sPrev === 0 || sNext === 0 || sPrev * sNext <= 0) {
+            tangents[i] = 0;
+        }
+        else {
+            const hPrev = dx[i - 1] ?? 1;
+            const hNext = dx[i] ?? 1;
+            const w1 = hPrev + 2 * hNext;
+            const w2 = 2 * hPrev + hNext;
+            tangents[i] = (w1 + w2) / (w1 / sPrev + w2 / sNext);
+        }
+    }
+    const firstSlope = slopes[0] ?? 0;
+    const t0 = tangents[0] ?? 0;
+    if (firstSlope === 0) {
+        tangents[0] = 0;
+    }
+    else if (Math.abs(t0) > 3 * Math.abs(firstSlope)) {
+        tangents[0] = 3 * firstSlope;
+    }
+    const lastSlope = slopes[n - 2] ?? 0;
+    const tLast = tangents[n - 1] ?? 0;
+    if (lastSlope === 0) {
+        tangents[n - 1] = 0;
+    }
+    else if (Math.abs(tLast) > 3 * Math.abs(lastSlope)) {
+        tangents[n - 1] = 3 * lastSlope;
+    }
+    let path = `M ${first.x.toFixed(2)} ${first.y.toFixed(2)}`;
+    for (let i = 0; i < n - 1; i += 1) {
+        const p1 = points[i];
+        const p2 = points[i + 1];
+        if (!p1 || !p2)
+            continue;
+        const h = dx[i] ?? 0;
+        const m1 = tangents[i] ?? 0;
+        const m2 = tangents[i + 1] ?? 0;
+        const cp1x = p1.x + h / 3;
+        const cp1y = p1.y + (m1 * h) / 3;
+        const cp2x = p2.x - h / 3;
+        const cp2y = p2.y - (m2 * h) / 3;
         path += ` C ${cp1x.toFixed(2)} ${cp1y.toFixed(2)}, ${cp2x.toFixed(2)} ${cp2y.toFixed(2)}, ${p2.x.toFixed(2)} ${p2.y.toFixed(2)}`;
     }
     return path;
@@ -133,18 +189,33 @@ export function buildCartesianGeometry(labels, series, options = {}) {
         y: scaleY(value),
         label: formatter(value),
     }));
-    const xLabels = labels.map((label, index) => ({
-        label,
-        x: mode === 'bar'
-            ? plot.left + (index + 0.5) * band
-            : labels.length <= 1
-                ? plot.left + plot.width / 2
-                : plot.left + (index / (labels.length - 1)) * plot.width,
-    }));
+    const pointXs = labels.map((_, index) => mode === 'bar'
+        ? plot.left + (index + 0.5) * band
+        : labels.length <= 1
+            ? plot.left + plot.width / 2
+            : plot.left + (index / (labels.length - 1)) * plot.width);
+    // Reserve space for the final tick. Keep all data points available for hover.
+    const xLabels = [];
+    const ticksX = labels.map((label, index) => {
+        const length = Array.from(label).reduce((n, ch) => n + (ch.charCodeAt(0) > 255 ? 13 : 8), 0);
+        const x = pointXs[index] ?? plot.left;
+        const left = Math.max(plot.left, Math.min(x - length / 2, plot.right - length));
+        return { index, label, left, right: left + length };
+    });
+    const lastTick = ticksX[ticksX.length - 1];
+    let nextLeft = plot.left;
+    for (const tick of ticksX) {
+        if (tick.left < nextLeft || tick.right > plot.right)
+            continue;
+        if (lastTick && tick !== lastTick && tick.right + 10 > lastTick.left)
+            continue;
+        xLabels.push({ index: tick.index, label: tick.label, x: (tick.left + tick.right) / 2, anchor: 'middle' });
+        nextLeft = tick.right + 10;
+    }
     const seriesCount = Math.max(1, series.length);
     const groupWidth = band * 0.64;
-    const gap = 3;
-    const barWidth = Math.max(3, (groupWidth - (seriesCount - 1) * gap) / seriesCount);
+    const gap = Math.min(3, groupWidth / (seriesCount * 4));
+    const barWidth = (groupWidth - (seriesCount - 1) * gap) / seriesCount;
     const barRadius = Math.min(6, barWidth / 2);
     const geometrySeries = series.map((item, seriesIndex) => {
         const color = resolveChartColor(seriesIndex, item.color);
@@ -152,7 +223,7 @@ export function buildCartesianGeometry(labels, series, options = {}) {
             const value = item.values[index] ?? 0;
             return {
                 value,
-                x: xLabels[index]?.x ?? plot.left,
+                x: pointXs[index] ?? plot.left,
                 y: scaleY(value),
             };
         });

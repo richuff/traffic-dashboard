@@ -1,7 +1,7 @@
 import { buildCartesianGeometry, nextChartId, resolveChartColor } from '../../core/chart.js';
 import { bindChartInteraction } from '../../core/chartInteraction.js';
 import { createChartEmpty, createChartLegend, createChartRoot, renderCartesianSvg, } from './chartShared.js';
-export function createLineChart({ labels, series, width = 640, height = 280, smooth = true, area = true, showLegend = true, showGrid = true, yTicks = 4, ariaLabel = '折线图', className = '', }) {
+export function createLineChart({ labels, series, height = 210, smooth = true, area = true, showLegend = true, showGrid = true, yTicks = 4, ariaLabel = '折线图', className = '', }) {
     const root = createChartRoot(className, 'line');
     if (labels.length === 0 || series.length === 0) {
         root.appendChild(createChartEmpty());
@@ -15,7 +15,6 @@ export function createLineChart({ labels, series, width = 640, height = 280, smo
     }
     const geometry = buildCartesianGeometry(labels, series, {
         mode: 'line',
-        width,
         height,
         smooth,
         area,

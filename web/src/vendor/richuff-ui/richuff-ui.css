@@ -32,6 +32,11 @@
   to { opacity: 1; transform: translateY(0); }
 }
 
+@keyframes huiPanelEnterUp {
+  from { opacity: 0; transform: translateY(calc(-100% + 6px)); }
+  to { opacity: 1; transform: translateY(-100%); }
+}
+
 @keyframes huiContentEnter {
   from { opacity: 0; transform: translateY(6px); }
   to { opacity: 1; transform: translateY(0); }
@@ -491,6 +496,11 @@
   flex-direction: column;
   font-family: var(--rui-font-sans);
   animation: huiPanelEnter var(--rui-dur-panel) var(--rui-ease);
+}
+.rui-select-popper.is-drop-up,
+.rui-dropdown-menu.is-drop-up,
+.rui-popconfirm-panel.is-drop-up {
+  animation-name: huiPanelEnterUp;
 }
 
 .rui-select-popper__search {
@@ -1140,6 +1150,9 @@
 
 /* Table */
 .rui-table-wrap {
+  box-sizing: border-box;
+  min-width: 0;
+  max-width: 100%;
   width: 100%;
   overflow-x: auto;
   border-radius: 14px;
@@ -1594,6 +1607,9 @@
 
 /* Charts */
 .rui-chart {
+  box-sizing: border-box;
+  min-width: 0;
+  max-width: 100%;
   --rui-chart-grid: rgba(15, 23, 42, 0.06);
   --rui-chart-axis: rgba(15, 23, 42, 0.14);
   width: 100%;
@@ -1682,25 +1698,32 @@
   text-overflow: ellipsis;
 }
 .rui-chart__canvas {
+  box-sizing: border-box;
+  max-width: 100%;
   width: 100%;
   min-width: 0;
+  overflow: hidden;
 }
 .rui-chart__svg {
   display: block;
   width: 100%;
   height: auto;
-  overflow: visible;
+  overflow: hidden;
 }
 .rui-chart--pie {
   display: flex;
   align-items: center;
-  gap: 8px 28px;
+  gap: 10px 20px;
   flex-wrap: wrap;
 }
 .rui-chart--pie .rui-chart__canvas {
-  flex: 1 1 280px;
-  max-width: 360px;
-  min-width: 220px;
+  flex: 0 1 var(--rui-pie-size, 144px);
+  width: var(--rui-pie-size, 144px);
+  max-width: min(100%, var(--rui-pie-size, 144px));
+  min-width: 0;
+}
+@media (max-width: 580px) {
+  .rui-chart--pie { --rui-pie-size: 128px; justify-content: center; }
 }
 .rui-chart__grid-line {
   stroke: var(--rui-chart-grid);
@@ -1760,7 +1783,7 @@
 .rui-chart.is-hovering .rui-chart__slice:not(.is-active) { opacity: 0.22; }
 .rui-chart__donut-value {
   fill: var(--rui-text-primary);
-  font-size: 20px;
+  font-size: 15px;
   font-weight: 700;
   letter-spacing: -0.02em;
   font-family: var(--rui-font-sans);
@@ -1769,7 +1792,7 @@
 }
 .rui-chart__donut-label {
   fill: #64748b;
-  font-size: 11px;
+  font-size: 10.5px;
   font-weight: 500;
   font-family: var(--rui-font-sans);
   transition: fill var(--rui-dur-micro) var(--rui-ease);

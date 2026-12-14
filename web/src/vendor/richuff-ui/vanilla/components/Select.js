@@ -32,6 +32,7 @@ export function createSelect({ options = [], value = '', placeholder = '请选�
         popperEl.style.left = `${coords.left}px`;
         popperEl.style.top = `${coords.top}px`;
         popperEl.style.width = `${coords.width}px`;
+        popperEl.classList.toggle('is-drop-up', coords.dropUp);
         popperEl.style.transform = coords.dropUp ? 'translateY(-100%)' : 'none';
         popperEl.style.transformOrigin = coords.dropUp ? 'bottom center' : 'top center';
     };

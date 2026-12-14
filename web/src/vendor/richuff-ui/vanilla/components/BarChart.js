@@ -1,7 +1,7 @@
 import { buildCartesianGeometry, nextChartId, resolveChartColor } from '../../core/chart.js';
 import { bindChartInteraction } from '../../core/chartInteraction.js';
 import { createChartEmpty, createChartLegend, createChartRoot, renderCartesianSvg, } from './chartShared.js';
-export function createBarChart({ labels, series, width = 640, height = 280, showLegend = true, showGrid = true, yTicks = 4, ariaLabel = '柱状图', className = '', }) {
+export function createBarChart({ labels, series, height = 210, showLegend = true, showGrid = true, yTicks = 4, ariaLabel = '柱状图', className = '', }) {
     const root = createChartRoot(className, 'bar');
     if (labels.length === 0 || series.length === 0) {
         root.appendChild(createChartEmpty());
@@ -15,7 +15,6 @@ export function createBarChart({ labels, series, width = 640, height = 280, show
     }
     const geometry = buildCartesianGeometry(labels, series, {
         mode: 'bar',
-        width,
         height,
         yTicks,
     });

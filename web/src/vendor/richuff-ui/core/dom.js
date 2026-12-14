@@ -18,10 +18,10 @@ export function computePopperPosition(triggerEl, { minWidth = 210, fullWidth = f
     const topRaw = rect.top / zoom;
     const bottomRaw = rect.bottom / zoom;
     const triggerWidth = rect.width / zoom;
-    const width = Math.max(triggerWidth, fullWidth ? triggerWidth : minWidth);
+    const width = Math.min(viewW - 16, Math.max(triggerWidth, fullWidth ? triggerWidth : minWidth));
     const spaceBelow = viewH - bottomRaw;
-    const dropUp = spaceBelow < maxPopperHeight && topRaw > maxPopperHeight;
-    const left = Math.min(leftRaw, Math.max(8, viewW - width - 8));
+    const dropUp = spaceBelow < maxPopperHeight + gap && topRaw > spaceBelow;
+    const left = Math.max(8, Math.min(leftRaw, viewW - width - 8));
     return {
         top: dropUp ? topRaw - gap : bottomRaw + gap,
         left,
