@@ -940,16 +940,25 @@ function buildSnapshot(day, opts = {}) {
   const sessKernel = session.kernelUp + session.kernelDown;
   const gapTotal = Math.max(0, sessKernel - sessLedger);
 
+  const now = Date.now();
+  const stale = IS_SERVER && (!state.lastPoll || now - state.lastPoll > 90 * 1000);
+  const effectiveOnline = stale ? false : state.online;
+  const effectiveError = stale
+    ? (state.lastPoll ? "本地客户端离线（超过 90 秒未同步）" : "等待本地客户端同步")
+    : state.lastError;
+  const effectiveConns = stale ? [] : state.conns;
+
   return {
-    now: Date.now(),
+    now,
     today,
     mode: IS_SERVER ? "server" : "client",
     hasServerSync: !IS_SERVER && Boolean(readHanamiCfg().serverUrl),
     status: {
-      online: state.online,
+      online: effectiveOnline,
+      stale,
       version: state.version,
       lastPoll: state.lastPoll,
-      error: state.lastError,
+      error: effectiveError,
       node: state.node,
       groups: state.groups,
       pollCount: state.pollCount,
@@ -962,7 +971,7 @@ function buildSnapshot(day, opts = {}) {
       hits: totals.hits,
       procs: totals.procs,
       hosts: totals.hosts,
-      active: state.conns.length,
+      active: effectiveConns.length,
       kernelUp: state.kernelUp,
       kernelDown: state.kernelDown,
       kernelDayUp,
@@ -973,13 +982,13 @@ function buildSnapshot(day, opts = {}) {
       sessionKernelDown: session.kernelDown,
       gapTotal,
       coverage: sessKernel > 0 ? Math.min(1, sessLedger / sessKernel) : 1,
-      upRate: rate.up,
-      downRate: rate.down,
+      upRate: stale ? 0 : rate.up,
+      downRate: stale ? 0 : rate.down,
       budget: readBudget(),
       budgetStatus: buildBudgetDetail(today),
     },
     filtered,
-    active: state.conns
+    active: effectiveConns
       .slice()
       .sort((a, b) => b.up + b.down - (a.up + a.down))
       .map((c) => ({
@@ -3548,48 +3557,6 @@ async function pushToHanami() {
     let parsed = {};
     try { parsed = JSON.parse(text); } catch { /* ignore */ }
     if (!resp.ok) throw new Error(parsed.error || `HTTP ${resp.status}`);
-    if (cfg.serverUrl && cfg.serverToken) {
-      const monthStats = buildStats({ range: "30", day: "all", exit: "proxied" });
-      const recent = buildStats({ range: "7", day: body.data.today, exit: "proxied" });
-      const recRows = [];
-      for (const h of (recent.hosts || []).slice(0, 40)) {
-        recRows.push({
-          ts: Date.now(),
-          day: body.data.today,
-          host: h.host,
-          proc: (recent.procs?.[0]?.proc || "clash"),
-          proxy: body.data.node || "—",
-          up: h.up || 0,
-          down: h.down || 0,
-          hits: h.hits || 1,
-        });
-      }
-      await fetch(cfg.serverUrl, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${cfg.serverToken}`,
-        },
-        body: JSON.stringify({
-          ts: Date.now(),
-          today: body.data.today,
-          node: body.data.node,
-          online: body.data.online,
-          downRate: body.metrics.proxy_down_rate_bps,
-          upRate: body.metrics.proxy_up_rate_bps,
-          todayTotal: Math.round((body.metrics.proxy_today_mb || 0) * 1048576),
-          monthUsed: Math.round((body.metrics.proxy_month_mb || 0) * 1048576),
-          activeConns: body.metrics.proxy_active_conns,
-          budget: body.data.budget,
-          topHosts: body.data.topHosts,
-          topProcs: body.data.topProcs,
-          proxies: body.data.proxies,
-          daysHistory: monthStats.days || [],
-          recentRecords: recRows,
-        }),
-        signal: AbortSignal.timeout(8000),
-      }).catch(() => {});
-    }
     return { ok: true, result: parsed };
   } finally {
     hanamiBusy = false;
@@ -3832,18 +3799,22 @@ function localUsage() {
 }
 
 async function buildClashStatus() {
+  const stale = IS_SERVER && (!state.lastPoll || Date.now() - state.lastPoll > 90 * 1000);
   const out = {
-    online: state.online,
+    online: stale ? false : state.online,
+    stale,
     mode: IS_SERVER ? "server" : "",
     localOnly: IS_SERVER,
     version: state.version,
-    lastError: state.lastError,
+    lastError: stale
+      ? (state.lastPoll ? "本地客户端离线（超过 90 秒未同步）" : "等待本地客户端同步")
+      : state.lastError,
     pipe: IS_SERVER ? null : pipeName,
     tun: null,
     groups: state.groups,
     currentNode: state.node,
     rules: 0,
-    connections: state.conns.length,
+    connections: stale ? 0 : state.conns.length,
     proxyCount: 0,
     config: null,
   };

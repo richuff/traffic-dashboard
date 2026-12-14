@@ -55,6 +55,7 @@ function newTarget() {
 
 export default function ManagePage({ active, store }) {
   const hasServerSync = Boolean(store?.data?.hasServerSync);
+  const isServer = store?.data?.mode === "server";
   const [cfg, setCfg] = useState(EMPTY_CFG);
   const [cfgLoading, setCfgLoading] = useState(true);
   const [reportBusy, setReportBusy] = useState(false);
@@ -66,9 +67,10 @@ export default function ManagePage({ active, store }) {
 
   useEffect(() => {
     if (!active) return;
-    loadConfig();
+    if (!hasServerSync) loadConfig();
+    else setCfgLoading(false);
     loadBackups();
-  }, [active]);
+  }, [active, hasServerSync]);
 
   const loadConfig = async () => {
     setCfgLoading(true);
@@ -159,25 +161,35 @@ export default function ManagePage({ active, store }) {
           <p className="panel-desc">定时报告推送、数据库快照备份 / 恢复 / 压缩与全量 CSV 导出。</p>
         </div>
         <div className="panel-head-tools manage-head-badges">
-          <Badge
-            label={cfg.enabled ? `定时推送已启用 · ${hourStr}` : "定时推送未启用"}
-            variant={cfg.enabled ? "success" : "neutral"}
-            dotStatus={cfg.enabled ? "online" : "offline"}
-          />
+          {!hasServerSync ? (
+            <Badge
+              label={cfg.enabled ? `定时推送已启用 · ${hourStr}` : "定时推送未启用"}
+              variant={cfg.enabled ? "success" : "neutral"}
+              dotStatus={cfg.enabled ? "online" : "offline"}
+            />
+          ) : (
+            <Badge label="定时报告已托管至服务端" variant="brand" />
+          )}
           <Badge label={`${backups.length} 份快照`} variant="brand" />
         </div>
       </div>
 
       <div className="rui-card__body panel-body manage-body">
+        {hasServerSync ? (
+          <section className="manage-section">
+            <div className="manage-section__head">
+              <div className="manage-section__title-wrap">
+                <h3 className="manage-section__title">定时报告推送（已迁移至服务端）</h3>
+                <p className="manage-section__desc">定时报告推送、订阅余额、iKuuu 每日签到与预算限额已拆至服务端统一托管执行，本机不再保留重复配置界面，请前往服务端控制台或花见「Clash 看板」管理。</p>
+              </div>
+            </div>
+          </section>
+        ) : (
         <section className="manage-section">
           <div className="manage-section__head">
             <div className="manage-section__title-wrap">
               <h3 className="manage-section__title">定时报告推送</h3>
-              <p className="manage-section__desc">
-                {hasServerSync
-                  ? "已连接服务端，定时报告推送已由服务端统一托管执行（本机不再重复自动发送）。"
-                  : "按日/月周期汇总流量总量、Top 进程与域名及出口分布，自动推送到指定通道。"}
-              </p>
+              <p className="manage-section__desc">按日/月周期汇总流量总量、Top 进程与域名及出口分布，自动推送到指定通道。</p>
             </div>
             <div className="rui-switch manage-switch-wrap">
               <button
@@ -428,6 +440,7 @@ export default function ManagePage({ active, store }) {
             </div>
           )}
         </section>
+        )}
 
         <section className="manage-section">
           <div className="manage-section__head">
@@ -470,7 +483,7 @@ export default function ManagePage({ active, store }) {
               <span className="manage-subhead__hint">点击直接下载 UTF-8 表格</span>
             </div>
             <div className="manage-export-grid">
-              {CSV_TABLES.map((t) => (
+              {CSV_TABLES.filter((t) => !(isServer && t.id === "capture_flow")).map((t) => (
                 <a key={t.id} className="manage-export-card" href={`/api/db/csv?table=${t.id}`} download>
                   <span className="manage-export-card__icon">
                     <Icon name="download" size={14} />

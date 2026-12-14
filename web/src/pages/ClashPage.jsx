@@ -101,7 +101,7 @@ function resolveProxyChain(startName, groupMap) {
   return chain;
 }
 
-function ProxyGroupList({ groups, allGroups, expanded, onToggle, busy, onGroupSpeed, onSwitch, onDetail }) {
+function ProxyGroupList({ groups, allGroups, expanded, onToggle, busy, onGroupSpeed, onSwitch, onDetail, readOnly = false }) {
   if (!groups || !groups.length) {
     return <Empty description="暂无代理组数据" icon="inbox" />;
   }
@@ -142,15 +142,17 @@ function ProxyGroupList({ groups, allGroups, expanded, onToggle, busy, onGroupSp
               </span>
               <span className="clash-group-meta">{candidates.length || g.count || 0} 个候选</span>
             </button>
-            <button
-              type="button"
-              className="kill-btn kill-btn--speed clash-group-speed"
-              title={`对「${g.name}」的全部候选节点测速（8 并发）`}
-              disabled={Boolean(busyText)}
-              onClick={() => onGroupSpeed(g.name)}
-            >
-              {busyText || "测速"}
-            </button>
+            {!readOnly ? (
+              <button
+                type="button"
+                className="kill-btn kill-btn--speed clash-group-speed"
+                title={`对「${g.name}」的全部候选节点测速（8 并发）`}
+                disabled={Boolean(busyText)}
+                onClick={() => onGroupSpeed(g.name)}
+              >
+                {busyText || "测速"}
+              </button>
+            ) : null}
             {isExpanded && candidates.length ? (
               <div className="clash-group-candidates">
                 {candidates.map((c) => {
@@ -161,15 +163,17 @@ function ProxyGroupList({ groups, allGroups, expanded, onToggle, busy, onGroupSp
                       <button
                         type="button"
                         className="clash-cand__pick"
-                        title={isCurrent ? `${c}（当前使用）` : `点击把「${g.name}」切换到「${c}」`}
-                        disabled={Boolean(busy[sKey])}
-                        onClick={() => onSwitch(g.name, c, isCurrent)}
+                        title={readOnly ? `${c}${isCurrent ? "（当前使用）" : ""}` : (isCurrent ? `${c}（当前使用）` : `点击把「${g.name}」切换到「${c}」`)}
+                        disabled={readOnly || Boolean(busy[sKey])}
+                        onClick={() => { if (!readOnly) onSwitch(g.name, c, isCurrent); }}
                       >
                         {busy[sKey] || c}
                       </button>
-                      <button type="button" className="clash-cand__info" title={`查看 ${c} 详情`} onClick={() => onDetail(c)}>
-                        详情
-                      </button>
+                      {!readOnly ? (
+                        <button type="button" className="clash-cand__info" title={`查看 ${c} 详情`} onClick={() => onDetail(c)}>
+                          详情
+                        </button>
+                      ) : null}
                     </div>
                   );
                 })}
@@ -1155,9 +1159,22 @@ export default function ClashPage({ active, store }) {
       });
   }, [active, view, refreshTick]);
 
+  const isServer = store?.data?.mode === "server";
+  const hasServerSync = Boolean(store?.data?.hasServerSync);
+  const visibleViews = useMemo(() => {
+    if (hasServerSync) return VIEWS.filter((v) => v.value !== "quota");
+    if (isServer) return VIEWS.filter((v) => v.value !== "rules" && v.value !== "files");
+    return VIEWS;
+  }, [hasServerSync, isServer]);
+
+  useEffect(() => {
+    if (hasServerSync && view === "quota") store.changeClashView("status");
+    else if (isServer && (view === "rules" || view === "files")) store.changeClashView("quota");
+  }, [hasServerSync, isServer, view, store]);
+
   /* 流量余额视图：读取预算状态；进入视图时自动执行 iKuuu 签到（当天已签则后端跳过） */
   useEffect(() => {
-    if (!active || view !== "quota") return;
+    if (!active || view !== "quota" || hasServerSync) return;
     let stop = false;
     fetchBudgetApi()
       .then((r) => { if (!stop && r.data && r.data.status) setBudgetStatus(r.data.status); })
@@ -1166,7 +1183,7 @@ export default function ClashPage({ active, store }) {
       .then((r) => { if (!stop && r.data) setCheckin(r.data); })
       .catch(() => { /* 签到失败不阻断页面 */ });
     return () => { stop = true; };
-  }, [active, view, refreshTick]);
+  }, [active, view, refreshTick, hasServerSync]);
 
   /* 配置文件：自动选中、按需加载 */
   const fileMeta = cache.files;
@@ -1352,7 +1369,7 @@ export default function ClashPage({ active, store }) {
           </div>
           <div className="clash-head-actions">
             <div className="seg" id="clash-refresh">
-              {VIEWS.map((v) => (
+              {visibleViews.map((v) => (
                 <button
                   key={v.value}
                   type="button"
@@ -1455,6 +1472,7 @@ export default function ClashPage({ active, store }) {
                     onGroupSpeed={speedGroup}
                     onSwitch={switchNode}
                     onDetail={setNodeName}
+                    readOnly={isServer}
                   />
                 </section>
               </>
@@ -1493,11 +1511,13 @@ export default function ClashPage({ active, store }) {
                       ? `匹配 ${proxyView.nodes.length} / ${proxies.nodeCount} 节点 · ${proxyView.groups.length} / ${proxies.groupCount} 组`
                       : `${proxies.nodeCount} 节点 / ${proxies.groupCount} 组`}
                   </span>
-                  <span className="clash-toolbar-actions">
-                    <button type="button" className="kill-btn kill-btn--speed" title="对当前全部代理组去重后批量测速（内核侧 16 并发）" disabled={Boolean(busy.__all__)} onClick={speedAll}>
-                      {busy.__all__ || "全部测速"}
-                    </button>
-                  </span>
+                  {!isServer ? (
+                    <span className="clash-toolbar-actions">
+                      <button type="button" className="kill-btn kill-btn--speed" title="对当前全部代理组去重后批量测速（内核侧 16 并发）" disabled={Boolean(busy.__all__)} onClick={speedAll}>
+                        {busy.__all__ || "全部测速"}
+                      </button>
+                    </span>
+                  ) : null}
                 </div>
 
                 {proxyView.groups.length ? (
@@ -1510,6 +1530,7 @@ export default function ClashPage({ active, store }) {
                     onGroupSpeed={speedGroup}
                     onSwitch={switchNode}
                     onDetail={setNodeName}
+                    readOnly={isServer}
                   />
                 ) : null}
 

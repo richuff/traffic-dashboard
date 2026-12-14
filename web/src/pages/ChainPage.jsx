@@ -94,6 +94,7 @@ function FlowEdge({ top, lineCls, thickness, tagText, tagCls = "", title, onTagC
 }
 
 export default function ChainPage({ active, data, store, onInspect }) {
+  const isServer = data?.mode === "server";
   const [showAllFlows, setShowAllFlows] = useState(false);
   const closingRef = useRef(new Set());
   const [, force] = useState(0);
@@ -272,15 +273,17 @@ export default function ChainPage({ active, data, store, onInspect }) {
             <div className="chain-detail-head">
               <span className="spec-sub-label">活跃链路明细</span>
               <span className="dim mono" id="chain-detail-count">共 {grouped.length} 条 · 总计 {fmtBytes(totalTraffic)}</span>
-              <button
-                type="button"
-                className="kill-btn kill-btn--all"
-                title="断开当前全部活跃连接（内核会立即关闭所有连接）"
-                disabled={closingRef.current.has("__all__")}
-                onClick={() => closeAll("__all__")}
-              >
-                {closingRef.current.has("__all__") ? "断开中…" : "断开全部"}
-              </button>
+              {!isServer ? (
+                <button
+                  type="button"
+                  className="kill-btn kill-btn--all"
+                  title="断开当前全部活跃连接（内核会立即关闭所有连接）"
+                  disabled={closingRef.current.has("__all__")}
+                  onClick={() => closeAll("__all__")}
+                >
+                  {closingRef.current.has("__all__") ? "断开中…" : "断开全部"}
+                </button>
+              ) : null}
             </div>
             <div className="table-wrap" id="chain-detail-table">
               <DataTable
@@ -336,7 +339,7 @@ export default function ChainPage({ active, data, store, onInspect }) {
                   { title: "上行", align: "right", width: "78px", sortValue: (r) => r.up || 0, render: (r) => <span className="num-up">{fmtBytes(r.up)}</span> },
                   { title: "连接", align: "right", width: "54px", sortValue: (r) => r.count || 0, render: (r) => r.count },
                   { title: "持续", align: "right", width: "62px", sortValue: (r) => r.dur || 0, render: (r) => <span className="cell-mono dim">{fmtDur(r.dur)}</span> },
-                  {
+                  ...(!isServer ? [{
                     title: "操作",
                     align: "right",
                     width: "72px",
@@ -357,7 +360,7 @@ export default function ChainPage({ active, data, store, onInspect }) {
                         </button>
                       );
                     },
-                  },
+                  }] : []),
                 ]}
                 rows={grouped.map((g, i) => ({ ...g, __key: i }))}
                 rowClick={(r) => ({

@@ -153,6 +153,10 @@ export function useTrafficStore() {
         ref.current.day = "";
         setDay("");
       }
+      if (d && d.mode === "server" && !location.hash.includes("view=") && ref.current.clashView === "status" && !sigRef.current.snap) {
+        ref.current.clashView = "quota";
+        setClashViewState("quota");
+      }
       const fp = snapshotFingerprint(d);
       if (fp !== sigRef.current.snap) {
         sigRef.current.snap = fp;

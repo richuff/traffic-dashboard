@@ -33,10 +33,17 @@ const NAV_GROUPS = [
 
 export const Topbar = memo(function Topbar({ theme, applyTheme, data, offline }) {
   const s = (data && data.status) || {};
-  const variant = offline || s.error ? "danger" : s.online ? "success" : "neutral";
-  const dotStatus = offline || s.error ? "err" : s.online ? "live" : "warn";
-  const label = offline ? "服务未响应" : s.online ? "采集正常" : (s.error ? "内核断开" : "连接中");
-  const title = s.error || (s.lastPoll ? "上次采集 " + new Date(s.lastPoll).toLocaleTimeString() : "");
+  const isServer = data?.mode === "server";
+  const variant = offline ? "danger" : s.stale ? "warning" : s.error ? "danger" : s.online ? "success" : "neutral";
+  const dotStatus = offline ? "err" : s.stale ? "warn" : s.error ? "err" : s.online ? "live" : "warn";
+  const label = offline
+    ? "服务未响应"
+    : s.online
+      ? (isServer ? "同步正常" : "采集正常")
+      : s.stale
+        ? (s.lastPoll ? "客户端离线" : "等待同步")
+        : (s.error ? "内核断开" : "连接中");
+  const title = s.error || (s.lastPoll ? "上次同步 " + new Date(s.lastPoll).toLocaleTimeString() : "");
 
   return (
     <header className="topbar">
