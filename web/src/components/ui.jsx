@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { LUCIDE_ICONS, resolveIconName } from "../vendor/richuff-ui/icons/lucideRegistry.js";
-import { createSelect } from "../vendor/richuff-ui/vanilla/index.js";
+import { createPopconfirm, createSelect } from "../vendor/richuff-ui/vanilla/index.js";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 
@@ -325,6 +325,32 @@ export function Select({ options, value = "", placeholder = "请选择...", clas
   useEffect(() => {
     instRef.current?.setValue(value);
   }, [value]);
+
+  return <span ref={hostRef} style={{ display: "contents" }} />;
+}
+
+/** richuff-ui 原生 Popconfirm 的 React 包装：在触发按钮附近弹出气泡确认框。 */
+export function Popconfirm({ title, label = "删除", confirmText = "确定", cancelText = "取消", className = "", onConfirm, onCancel }) {
+  const hostRef = useRef(null);
+  const cbRef = useRef({ onConfirm, onCancel });
+  cbRef.current = { onConfirm, onCancel };
+
+  useEffect(() => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    if (className) btn.className = className;
+    btn.textContent = label;
+    const inst = createPopconfirm({
+      trigger: btn,
+      title,
+      confirmText,
+      cancelText,
+      onConfirm: () => cbRef.current.onConfirm?.(),
+      onCancel: () => cbRef.current.onCancel?.(),
+    });
+    hostRef.current.appendChild(inst.el);
+    return () => inst.destroy();
+  }, [title, label, confirmText, cancelText, className]);
 
   return <span ref={hostRef} style={{ display: "contents" }} />;
 }

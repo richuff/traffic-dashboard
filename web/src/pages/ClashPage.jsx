@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Button, DataTable, Drawer, Empty, ErrorBox, Icon, PanelSkeleton, Progress, Select } from "../components/ui.jsx";
+import { Button, DataTable, Drawer, Empty, ErrorBox, Icon, PanelSkeleton, Popconfirm, Progress, Select } from "../components/ui.jsx";
 import {
   delayLevel,
   detectRegion,
@@ -1105,8 +1105,6 @@ export default function ClashPage({ active, store }) {
   const [proxyMode, setProxyMode] = useState("grouped");
   const [proxySort, setProxySort] = useState("default");
   const [ruleSearch, setRuleSearch] = useState("");
-  const [confirmRule, setConfirmRule] = useState("");
-  const confirmTimer = useRef(0);
 
   const [nodeName, setNodeName] = useState(null);
   const [budgetOpen, setBudgetOpen] = useState(false);
@@ -1303,15 +1301,7 @@ export default function ClashPage({ active, store }) {
   };
 
   /* 规则删除 */
-  const handleDeleteRule = async (ruleStr, label) => {
-    if (confirmRule !== ruleStr) {
-      setConfirmRule(ruleStr);
-      clearTimeout(confirmTimer.current);
-      confirmTimer.current = setTimeout(() => setConfirmRule(""), 3000);
-      return;
-    }
-    clearTimeout(confirmTimer.current);
-    setConfirmRule("");
+  const handleDeleteRule = async (ruleStr) => {
     try {
       await saveRuleApi({ action: "delete", rule: ruleStr });
       toast.success("规则已删除并生效");
@@ -1621,11 +1611,15 @@ export default function ClashPage({ active, store }) {
                           render: (r) => {
                             if (/^match$/i.test(r.type || "")) return <span className="dim" title="MATCH 是兜底规则，不支持删除">—</span>;
                             const ruleStr = `${r.type},${r.payload},${r.proxy}`;
-                            const confirming = confirmRule === ruleStr;
                             return (
-                              <button type="button" className="rule-del" onClick={() => handleDeleteRule(ruleStr)}>
-                                {confirming ? "确认？" : "删除"}
-                              </button>
+                              <Popconfirm
+                                title={`确认删除规则「${r.payload || r.type}」？`}
+                                label="删除"
+                                confirmText="删除"
+                                cancelText="取消"
+                                className="rule-del"
+                                onConfirm={() => handleDeleteRule(ruleStr)}
+                              />
                             );
                           },
                         },
