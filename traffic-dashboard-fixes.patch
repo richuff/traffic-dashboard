@@ -1,0 +1,679 @@
+diff '--color=auto' -ruN '--exclude=__pycache__' '--exclude=*.pyc' repo_orig/README.md repo/traffic-dashboard-e4147fa137849f77c60eac26980064db687ba152/README.md
+--- a/README.md	2026-12-17 07:58:42.853331135 +0000
++++ b/README.md	2026-12-17 08:20:32.055158236 +0000
+@@ -65,7 +65,7 @@
+   - `minute_agg` — 每分钟按 进程+域名 的聚合，异常检测的比对基准
+   - `kernel_day` — 内核累计字节的当日增量，用来算采集覆盖率
+ - `capture_flow` — 抓包记录（含 WS/SSE），正文大于 8 KB 的部分另存到 `capture/bodies/`
+-- 采集间隔 2 秒，节点信息每 15 秒刷新一次。
++- 采集间隔默认 250 毫秒（可通过环境变量 `POLL_MS` 调整），节点信息每 15 秒刷新一次。
+ - 流量按连接的 `id` 做差分累计，因此长连接的增量是准确的，不会重复计数。
+ - 想清空重来：`curl -X POST http://127.0.0.1:7900/api/reset`
+ 
+@@ -146,7 +146,7 @@
+ 
+ 数据库维护：
+ 
+-- **备份**：`VACUUM INTO` 生成一致性快照，存到 `backups/traffic-YYYYMMDD-HHmmss.db`
++- **备份**：`VACUUM INTO` 生成一致性快照，存到 `backups/traffic-<毫秒时间戳>.db`
+ - **恢复**：从备份列表点恢复；恢复前自动再备份一次，采用 ATTACH 事务逐表替换，不中断服务
+ - **VACUUM**：在线整理 `traffic.db`，回收空间
+ - **CSV 导出**：`traffic_daily` / `timeline` / `events` / `conn_log` / `capture_flow` 五张表全量导出（UTF-8 BOM）
+diff '--color=auto' -ruN '--exclude=__pycache__' '--exclude=*.pyc' repo_orig/capture/mitm_addon.py repo/traffic-dashboard-e4147fa137849f77c60eac26980064db687ba152/capture/mitm_addon.py
+--- a/capture/mitm_addon.py	2026-12-17 07:58:42.856331260 +0000
++++ b/capture/mitm_addon.py	2026-12-17 08:20:32.054158236 +0000
+@@ -10,7 +10,9 @@
+ import re
+ import socket
+ import threading
++import time
+ import urllib.parse
++from concurrent.futures import ThreadPoolExecutor
+ import urllib.request
+ from ctypes import wintypes
+ 
+@@ -29,6 +31,7 @@
+ _iphlpapi = ctypes.WinDLL("iphlpapi")
+ PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+ AF_INET = 2
++AF_INET6 = 23
+ TCP_TABLE_OWNER_PID_ALL = 5
+ 
+ 
+@@ -43,6 +46,19 @@
+     ]
+ 
+ 
++class _MIB_TCP6ROW_OWNER_PID(ctypes.Structure):
++    _fields_ = [
++        ("ucLocalAddr", ctypes.c_ubyte * 16),
++        ("dwLocalScopeId", wintypes.DWORD),
++        ("dwLocalPort", wintypes.DWORD),
++        ("ucRemoteAddr", ctypes.c_ubyte * 16),
++        ("dwRemoteScopeId", wintypes.DWORD),
++        ("dwRemotePort", wintypes.DWORD),
++        ("dwState", wintypes.DWORD),
++        ("dwOwningPid", wintypes.DWORD),
++    ]
++
++
+ _iphlpapi.GetExtendedTcpTable.argtypes = [
+     ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD), wintypes.BOOL,
+     wintypes.ULONG, ctypes.c_int, wintypes.ULONG,
+@@ -57,28 +73,42 @@
+ _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+ 
+ _proc_cache = {}
++_proc_cache_lock = threading.Lock()
++_PROC_CACHE_TTL = 30.0
++_PROC_CACHE_MAX = 512
++_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="tl-capture")
+ 
+ 
+-def _pid_for_port(port):
++def _pid_for_port_family(port, family, row_cls):
+     size = wintypes.DWORD(0)
+-    if _iphlpapi.GetExtendedTcpTable(None, ctypes.byref(size), False, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0) != 122:
++    if _iphlpapi.GetExtendedTcpTable(None, ctypes.byref(size), False, family, TCP_TABLE_OWNER_PID_ALL, 0) != 122:
+         return 0
+     buf = ctypes.create_string_buffer(size.value)
+-    if _iphlpapi.GetExtendedTcpTable(buf, ctypes.byref(size), False, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0) != 0:
++    if _iphlpapi.GetExtendedTcpTable(buf, ctypes.byref(size), False, family, TCP_TABLE_OWNER_PID_ALL, 0) != 0:
+         return 0
+     count = ctypes.cast(buf, ctypes.POINTER(wintypes.DWORD)).contents.value
+-    rows = ctypes.cast(ctypes.byref(buf, 4), ctypes.POINTER(_MIB_TCPROW_OWNER_PID * count)).contents
++    rows = ctypes.cast(ctypes.byref(buf, 4), ctypes.POINTER(row_cls * count)).contents
+     for row in rows:
+         if socket.ntohs(row.dwLocalPort & 0xFFFF) == port:
+             return int(row.dwOwningPid)
+     return 0
+ 
+ 
++def _pid_for_port(port):
++    pid = _pid_for_port_family(port, AF_INET, _MIB_TCPROW_OWNER_PID)
++    if pid:
++        return pid
++    return _pid_for_port_family(port, AF_INET6, _MIB_TCP6ROW_OWNER_PID)
++
++
+ def _proc_info(pid):
+     if not pid:
+         return "", ""
+-    if pid in _proc_cache:
+-        return _proc_cache[pid]
++    now = time.monotonic()
++    with _proc_cache_lock:
++        cached = _proc_cache.get(pid)
++        if cached and now - cached[2] < _PROC_CACHE_TTL:
++            return cached[0], cached[1]
+     name, path = "", ""
+     handle = _kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+     if handle:
+@@ -90,7 +120,14 @@
+                 name = os.path.basename(path)
+         finally:
+             _kernel32.CloseHandle(handle)
+-    _proc_cache[pid] = (name, path)
++    with _proc_cache_lock:
++        if len(_proc_cache) >= _PROC_CACHE_MAX:
++            expired = [k for k, v in _proc_cache.items() if now - v[2] >= _PROC_CACHE_TTL]
++            for k in expired:
++                _proc_cache.pop(k, None)
++            if len(_proc_cache) >= _PROC_CACHE_MAX:
++                _proc_cache.clear()
++        _proc_cache[pid] = (name, path, now)
+     return name, path
+ 
+ 
+@@ -198,11 +235,13 @@
+         pass
+ 
+ 
+-def _handle(flow, payload):
+-    if flow is not None and flow.request:
+-        _post_body(payload["id"], "req", payload.pop("_reqFull", b""))
+-    if flow is not None and flow.response:
+-        _post_body(payload["id"], "resp", payload.pop("_respFull", b""))
++def _handle(payload):
++    req_full = payload.pop("_reqFull", b"")
++    resp_full = payload.pop("_respFull", b"")
++    if req_full:
++        _post_body(payload["id"], "req", req_full)
++    if resp_full:
++        _post_body(payload["id"], "resp", resp_full)
+     _post(payload)
+ 
+ 
+@@ -226,7 +265,7 @@
+     payload = {
+         "id": flow.id,
+         "ts": int((req.timestamp_start or 0) * 1000),
+-        "method": "SSE" if is_sse else req.method,
++        "method": req.method,
+         "scheme": req.scheme,
+         "host": req.pretty_host,
+         "port": req.port,
+@@ -236,7 +275,7 @@
+         "contentType": resp_type,
+         "reqSize": len(req.raw_content or b""),
+         "respSize": len(resp.raw_content or b"") if resp else 0,
+-        "duration": ((resp.timestamp_end or 0) - (req.timestamp_start or 0)) if resp else 0,
++        "duration": max(0.0, resp.timestamp_end - req.timestamp_start) if (resp and resp.timestamp_end and req.timestamp_start) else 0,
+         "client": "%s:%s" % peer if peer else "",
+         "reqHeaders": dict(req.headers),
+         "respHeaders": dict(resp.headers) if resp else {},
+@@ -254,7 +293,7 @@
+     payload["procPath"] = flow.metadata.get("tl_proc_path", "")
+     if not payload["proc"]:
+         _attach_process(payload, flow)
+-    threading.Thread(target=_handle, args=(flow, payload), daemon=True).start()
++    _executor.submit(_handle, payload)
+ 
+ 
+ def websocket_message(flow: http.HTTPFlow) -> None:
+@@ -309,4 +348,4 @@
+     }
+     if not payload["proc"]:
+         _attach_process(payload, flow)
+-    threading.Thread(target=_handle, args=(None, payload), daemon=True).start()
++    _executor.submit(_handle, payload)
+diff '--color=auto' -ruN '--exclude=__pycache__' '--exclude=*.pyc' repo_orig/server.js repo/traffic-dashboard-e4147fa137849f77c60eac26980064db687ba152/server.js
+--- a/server.js	2026-12-17 07:58:42.853331135 +0000
++++ b/server.js	2026-12-17 08:20:32.052158236 +0000
+@@ -512,15 +512,15 @@
+   rate.down = Math.max(0, Math.round((session.ledgerDown - first.down) / dt));
+ }
+ 
++const stSelectMinuteHist = db.prepare(
++  `SELECT up, down FROM minute_agg
++   WHERE minute >= ? AND minute < ? AND k = ? ORDER BY minute DESC`
++);
++
+ function checkAnomaly(key, proc, host, down, up, now) {
+   if (down + up < ALERT_MIN_BYTES) return;
+ 
+-  const hist = db
+-    .prepare(
+-      `SELECT up, down FROM minute_agg
+-       WHERE minute >= ? AND minute < ? AND k = ? ORDER BY minute DESC`
+-    )
+-    .all(now - ALERT_WINDOW_MIN, now, key);
++  const hist = stSelectMinuteHist.all(now - ALERT_WINDOW_MIN, now, key);
+ 
+   if (hist.length < 2) return; // 样本太少，不下结论
+ 
+@@ -689,7 +689,7 @@
+         if (!prev) {
+           // 第一次见到这条连接。如果它早已建立，它累积的字节是我们开始观测
+           // 之前发生的，不该算进台账——只把它当作基线记下来。
+-          const startedAt = c.start ? new Date(c.start).getTime() : now;
++          const startedAt = c.start ? (Date.parse(c.start) || now) : now;
+           if (now - startedAt <= 60000) {
+             dUp = c.up;
+             dDown = c.down;
+@@ -793,8 +793,20 @@
+   } catch { /* ignore */ }
+   // 抓包结果保留 2 天，且最多 3000 条
+   try {
+-    db.prepare("DELETE FROM capture_flow WHERE ts < ?").run(now - 2 * 86400000);
+-    db.prepare("DELETE FROM capture_flow WHERE id NOT IN (SELECT id FROM capture_flow ORDER BY ts DESC LIMIT 3000)").run();
++    const cutoffTs = now - 2 * 86400000;
++    const expiredIds = db.prepare(
++      `SELECT id FROM capture_flow
++       WHERE ts < ? OR id NOT IN (SELECT id FROM capture_flow ORDER BY ts DESC LIMIT 3000)`
++    ).all(cutoffTs);
++    if (expiredIds.length) {
++      for (const r of expiredIds) {
++        for (const kind of ["req", "resp"]) {
++          try { fs.unlinkSync(captureBodyFile(r.id, kind)); } catch { /* ignore */ }
++        }
++      }
++      db.prepare("DELETE FROM capture_flow WHERE ts < ?").run(cutoffTs);
++      db.prepare("DELETE FROM capture_flow WHERE id NOT IN (SELECT id FROM capture_flow ORDER BY ts DESC LIMIT 3000)").run();
++    }
+     // 同步清理超过 2 天的完整正文文件
+     if (fs.existsSync(CAPTURE_BODIES)) {
+       for (const name of fs.readdirSync(CAPTURE_BODIES)) {
+@@ -1644,42 +1656,76 @@
+   } catch {
+     throw new Error("URL 不合法");
+   }
++  if (url.protocol !== "http:" && url.protocol !== "https:") {
++    throw new Error("仅支持 http / https 协议重放");
++  }
+   const headers = {};
++  const setHeaderCI = (name, value) => {
++    const low = String(name).toLowerCase();
++    for (const existing of Object.keys(headers)) {
++      if (existing.toLowerCase() === low) delete headers[existing];
++    }
++    if (value !== null && value !== "") headers[name] = String(value);
++  };
+   const original = parseHeaderPairs(row.req_headers);
+-  for (const h of original) headers[h.name] = h.value;
++  for (const h of original) setHeaderCI(h.name, h.value);
+   for (const [k, v] of Object.entries(patch.headers || {})) {
+-    if (v === null || v === "") delete headers[k];
+-    else headers[k] = String(v);
++    setHeaderCI(k, v);
++  }
++  for (const skip of ["host", "content-length", "accept-encoding"]) {
++    setHeaderCI(skip, null);
+   }
+-  delete headers.host;
+-  delete headers["content-length"];
+-  delete headers["accept-encoding"];
+   const rawBody = patch.body != null ? String(patch.body) : (row.body_encoding === "text" ? (row.req_body || "") : "");
+-  const opts = { method, headers, redirect: "manual", signal: AbortSignal.timeout(15000) };
+-  if (!["GET", "HEAD"].includes(method) && rawBody) opts.body = rawBody;
++  const reqBodyBuf = !["GET", "HEAD"].includes(method) && rawBody ? Buffer.from(rawBody, "utf8") : null;
++  if (reqBodyBuf) headers["content-length"] = String(reqBodyBuf.length);
+   const httpModule = url.protocol === "http:" ? require("http") : require("https");
+   const port = url.port || (url.protocol === "https:" ? 443 : 80);
++  const MAX_REPLAY_BYTES = 2 * 1024 * 1024;
+   return new Promise((resolve, reject) => {
++    let settled = false;
++    const finish = (fn, val) => {
++      if (settled) return;
++      settled = true;
++      clearTimeout(timer);
++      fn(val);
++    };
+     const req = httpModule.request({
+       hostname: url.hostname, port, path: url.pathname + url.search, method, headers,
+-      rejectUnauthorized: false, timeout: 15000,
++      rejectUnauthorized: patch.insecure !== true, timeout: 15000,
+     }, (res) => {
+       const chunks = [];
+-      res.on("data", (c) => chunks.push(c));
+-      res.on("end", () => {
++      let total = 0;
++      let truncated = false;
++      res.on("data", (c) => {
++        total += c.length;
++        if (total <= MAX_REPLAY_BYTES) {
++          chunks.push(c);
++        } else {
++          const remain = MAX_REPLAY_BYTES - (total - c.length);
++          if (remain > 0) chunks.push(c.subarray(0, remain));
++          truncated = true;
++          res.destroy();
++        }
++      });
++      const doneRes = () => {
+         const buf = Buffer.concat(chunks);
+-        resolve({
++        finish(resolve, {
+           status: res.statusCode,
+           statusText: res.statusMessage || "",
+           headers: res.headers,
+           bodyPreview: buf.slice(0, 8192).toString("utf8"),
+-          size: buf.length,
++          size: total,
++          truncated,
+         });
+-      });
++      };
++      res.on("end", doneRes);
++      res.on("close", () => { if (truncated) doneRes(); });
++      res.on("error", (err) => { if (!truncated) finish(reject, err); });
+     });
++    const timer = setTimeout(() => req.destroy(new Error("重放请求超时")), 15000);
+     req.on("timeout", () => req.destroy(new Error("重放请求超时")));
+-    req.on("error", reject);
+-    if (opts.body) req.write(opts.body);
++    req.on("error", (err) => finish(reject, err));
++    if (reqBodyBuf) req.write(reqBodyBuf);
+     req.end();
+   });
+ }
+@@ -2549,18 +2595,30 @@
+     try {
+       const type = String(t.type || "");
+       if (type === "webhook") {
+-        await fetch(t.url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text }) });
++        const r = await fetch(t.url, {
++          method: "POST",
++          headers: { "Content-Type": "application/json" },
++          body: JSON.stringify({ text }),
++          signal: AbortSignal.timeout(15000),
++        });
++        if (!r.ok) throw new Error(`HTTP ${r.status}: ${(await r.text()).slice(0, 120)}`);
+       } else if (type === "telegram") {
+         const token = String(t.token || ""), chat = String(t.chat || "");
+-        await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+-          method: "POST", headers: { "Content-Type": "application/json" },
+-          body: JSON.stringify({ chat_id: chat, text, parse_mode: "Markdown" }),
++        const r = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
++          method: "POST",
++          headers: { "Content-Type": "application/json" },
++          body: JSON.stringify({ chat_id: chat, text }),
++          signal: AbortSignal.timeout(15000),
+         });
++        if (!r.ok) throw new Error(`HTTP ${r.status}: ${(await r.text()).slice(0, 120)}`);
+       } else if (type === "bark") {
+-        await fetch(`${String(t.url || "").replace(/\/$/, "")}/${encodeURIComponent(title)}`, {
+-          method: "POST", headers: { "Content-Type": "application/json" },
++        const r = await fetch(`${String(t.url || "").replace(/\/$/, "")}/${encodeURIComponent(title)}`, {
++          method: "POST",
++          headers: { "Content-Type": "application/json" },
+           body: JSON.stringify({ body: text, title }),
++          signal: AbortSignal.timeout(15000),
+         });
++        if (!r.ok) throw new Error(`HTTP ${r.status}: ${(await r.text()).slice(0, 120)}`);
+       } else if (type === "email") {
+         await sendSmtpMail({
+           host: t.host,
+@@ -2618,7 +2676,11 @@
+     const like = `%${q}%`;
+     args.push(like, like, like, like);
+   }
+-  if (method) { where.push("method = ?"); args.push(String(method).toUpperCase()); }
++  if (method) {
++    const m = String(method).toUpperCase();
++    if (m === "SSE") where.push("(ws_kind = 'SSE' OR method = 'SSE')");
++    else { where.push("method = ?"); args.push(m); }
++  }
+   const s = String(status || "");
+   if (/^[1-5]xx$/i.test(s)) {
+     const base = Number(s[0]) * 100;
+@@ -3621,27 +3683,48 @@
+ 
+ const REPORTS_FILE = path.join(DATA_DIR, "reports.json");
+ 
++function parseReportHour(v) {
++  if (v === "" || v === null || v === undefined) return 9;
++  const n = Number(v);
++  if (!Number.isFinite(n)) return 9;
++  return Math.min(Math.max(Math.trunc(n), 0), 23);
++}
++
++function parseReportWeekDay(v) {
++  if (v === "" || v === null || v === undefined) return 1;
++  const n = Number(v);
++  if (!Number.isFinite(n)) return 1;
++  return Math.min(Math.max(Math.trunc(n), 0), 6);
++}
++
+ function readReports() {
+   try {
+     const j = JSON.parse(fs.readFileSync(REPORTS_FILE, "utf8"));
+     return {
+       enabled: Boolean(j.enabled),
++      schedule: j.schedule === "weekly" ? "weekly" : "daily",
++      weekDay: parseReportWeekDay(j.weekDay),
+       days: Number(j.days) === 7 ? 7 : 30,
+-      hour: Math.min(Math.max(Number(j.hour) || 9, 0), 23),
++      hour: parseReportHour(j.hour),
+       title: String(j.title || "流量报告"),
++      lastSentDay: String(j.lastSentDay || ""),
+       targets: Array.isArray(j.targets) ? j.targets : [],
+     };
+   } catch {
+-    return { enabled: false, days: 30, hour: 9, title: "流量报告", targets: [] };
++    return { enabled: false, schedule: "daily", weekDay: 1, days: 30, hour: 9, title: "流量报告", lastSentDay: "", targets: [] };
+   }
+ }
+ 
+ function writeReports(obj) {
++  const prev = obj.lastSentDay !== undefined ? obj.lastSentDay : readReports().lastSentDay;
+   const saved = {
+     enabled: Boolean(obj.enabled),
++    schedule: obj.schedule === "weekly" ? "weekly" : "daily",
++    weekDay: parseReportWeekDay(obj.weekDay),
+     days: Number(obj.days) === 7 ? 7 : 30,
+-    hour: Math.min(Math.max(Number(obj.hour) || 9, 0), 23),
++    hour: parseReportHour(obj.hour),
+     title: String(obj.title || "流量报告").slice(0, 100),
++    lastSentDay: String(prev || "").slice(0, 16),
+     targets: (Array.isArray(obj.targets) ? obj.targets : []).slice(0, 10).map((t) => ({
+       type: ["webhook", "telegram", "bark", "email"].includes(t.type) ? t.type : "webhook",
+       url: String(t.url || "").slice(0, 500),
+@@ -3673,17 +3756,47 @@
+   return { ok: true, size: fs.statSync(RESOLVED_DB_FILE).size };
+ }
+ 
++const CSV_ALLOWED_TABLES = ["traffic_daily", "timeline", "events", "conn_log", "capture_flow"];
++
++function csvEscapeCell(v) {
++  if (v == null) return "";
++  if (typeof v === "number") return Number.isFinite(v) ? String(v) : "";
++  let s = String(v);
++  if (/^[=+\-@\t\r]/.test(s)) s = "'" + s;
++  return /[",\r\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
++}
++
+ function exportCsv(table) {
+-  const allowed = ["traffic_daily", "timeline", "events", "conn_log", "capture_flow"];
+-  if (!allowed.includes(table)) throw new Error("不支持导出的表");
++  if (!CSV_ALLOWED_TABLES.includes(table)) throw new Error("不支持导出的表");
+   const rows = db.prepare(`SELECT * FROM ${table} LIMIT 200000`).all();
+   if (!rows.length) return "";
+   const cols = Object.keys(rows[0]);
+-  const esc = (v) => {
+-    const s = v == null ? "" : String(v);
+-    return /[",\r\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+-  };
+-  return [cols.join(","), ...rows.map((r) => cols.map((c) => esc(r[c])).join(","))].join("\r\n");
++  return [cols.join(","), ...rows.map((r) => cols.map((c) => csvEscapeCell(r[c])).join(","))].join("\r\n");
++}
++
++function streamCsv(table, res) {
++  if (!CSV_ALLOWED_TABLES.includes(table)) throw new Error("不支持导出的表");
++  const stmt = db.prepare(`SELECT * FROM ${table} LIMIT 200000`);
++  res.writeHead(200, {
++    "Content-Type": "text/csv; charset=utf-8",
++    "Content-Disposition": `attachment; filename="${table}.csv"`,
++  });
++  res.write("\ufeff");
++  let cols = null;
++  let chunk = [];
++  for (const row of stmt.iterate()) {
++    if (!cols) {
++      cols = Object.keys(row);
++      chunk.push(cols.join(","));
++    }
++    chunk.push(cols.map((c) => csvEscapeCell(row[c])).join(","));
++    if (chunk.length >= 500) {
++      res.write(chunk.join("\r\n") + "\r\n");
++      chunk = [];
++    }
++  }
++  if (chunk.length) res.write(chunk.join("\r\n"));
++  res.end();
+ }
+ 
+ function parseUserinfoHeader(header) {
+@@ -4174,6 +4287,24 @@
+   return { ok: true, ts };
+ }
+ 
++const loginFailures = new Map();
++const LOGIN_MAX_FAILS = 10;
++const LOGIN_WINDOW_MS = 15 * 60 * 1000;
++
++function isLocalOriginAllowed(req) {
++  const origin = req.headers.origin;
++  if (!origin) return true; // curl / mitmproxy addon / 同源非浏览器请求
++  try {
++    const o = new URL(origin);
++    const reqHost = String(req.headers.host || "").split(":")[0].toLowerCase();
++    const originHost = o.hostname.toLowerCase();
++    if (originHost === reqHost) return true;
++    return originHost === "127.0.0.1" || originHost === "localhost" || originHost === "::1";
++  } catch {
++    return false;
++  }
++}
++
+ const server = http.createServer(async (req, res) => {
+   try {
+     let url;
+@@ -4183,6 +4314,12 @@
+       return json(res, 400, { error: "无效的请求地址" });
+     }
+ 
++    if (!IS_SERVER && url.pathname.startsWith("/api/") && ["POST", "PUT", "PATCH", "DELETE"].includes(req.method)) {
++      if (!isLocalOriginAllowed(req)) {
++        return json(res, 403, { error: "拒绝跨站请求（Origin 校验未通过）" });
++      }
++    }
++
+     if (IS_SERVER) {
+       if (url.pathname === "/api/ingest" && req.method === "POST") {
+         if (!INGEST_TOKEN) return json(res, 503, { error: "TRAFFIC_INGEST_TOKEN 未配置" });
+@@ -4201,10 +4338,19 @@
+       const sid = (req.headers.cookie || "").match(/(?:^|;\s*)traffic_sid=([0-9a-f]+)/)?.[1] || "";
+       if (url.pathname === "/api/login" && req.method === "POST") {
+         try {
++          const ip = String(req.headers["x-forwarded-for"] || req.socket.remoteAddress || "unknown").split(",")[0].trim();
++          const now = Date.now();
++          const rec = loginFailures.get(ip);
++          if (rec && now - rec.firstAt < LOGIN_WINDOW_MS && rec.count >= LOGIN_MAX_FAILS) {
++            return json(res, 429, { error: "登录失败次数过多，请 15 分钟后再试" });
++          }
+           const body = await readJsonBody(req);
+           if (PASSWORD && (typeof body.password !== "string" || !crypto.timingSafeEqual(shaBuf(PASSWORD), shaBuf(body.password)))) {
++            if (!rec || now - rec.firstAt >= LOGIN_WINDOW_MS) loginFailures.set(ip, { count: 1, firstAt: now });
++            else rec.count += 1;
+             return json(res, 401, { error: "管理密码不正确" });
+           }
++          loginFailures.delete(ip);
+           const remember = body.remember !== false;
+           const ttl = remember ? 30 * 86400000 : 12 * 3600000;
+           const newSid = crypto.randomBytes(32).toString("hex");
+@@ -4343,7 +4489,8 @@
+ 
+     if (url.pathname === "/api/capture/flow" && req.method === "POST") {
+       try {
+-        if (req.headers["x-capture-token"] !== CAPTURE_TOKEN) {
++        const tok = req.headers["x-capture-token"];
++        if (typeof tok !== "string" || !crypto.timingSafeEqual(shaBuf(tok), shaBuf(CAPTURE_TOKEN))) {
+           return json(res, 403, { error: "抓包令牌无效" });
+         }
+         const body = await readJsonBody(req, 512 * 1024);
+@@ -4389,9 +4536,14 @@
+ 
+     if (url.pathname === "/api/capture/body" && req.method === "POST") {
+       try {
+-        if (req.headers["x-capture-token"] !== CAPTURE_TOKEN) {
++        const tok = req.headers["x-capture-token"];
++        if (typeof tok !== "string" || !crypto.timingSafeEqual(shaBuf(tok), shaBuf(CAPTURE_TOKEN))) {
+           return json(res, 403, { error: "抓包令牌无效" });
+         }
++        if (capture.paused) {
++          req.resume();
++          return json(res, 200, { ok: true, skipped: true });
++        }
+         const id = url.searchParams.get("id") || "";
+         const kind = url.searchParams.get("kind") === "req" ? "req" : "resp";
+         if (!id) return json(res, 400, { error: "缺少 id" });
+@@ -4819,14 +4971,10 @@
+     if (url.pathname === "/api/db/csv" && req.method === "GET") {
+       try {
+         const table = url.searchParams.get("table") || "traffic_daily";
+-        const csv = exportCsv(table);
+-        res.writeHead(200, {
+-          "Content-Type": "text/csv; charset=utf-8",
+-          "Content-Disposition": `attachment; filename="${table}.csv"`,
+-        });
+-        return res.end("\ufeff" + csv);
++        return streamCsv(table, res);
+       } catch (e) {
+-        return json(res, 400, { error: e.message });
++        if (!res.headersSent) return json(res, 400, { error: e.message });
++        return res.end();
+       }
+     }
+     if (url.pathname === "/api/db/backups" && req.method === "GET") {
+@@ -4856,10 +5004,19 @@
+         db.exec(`ATTACH DATABASE '${safeSrc}' AS restore_src`);
+         try {
+           const tables = ["traffic_daily", "timeline", "events", "conn_seen", "minute_agg", "kernel_day", "conn_log", "capture_flow"];
++          const existing = new Set(
++            db.prepare("SELECT name FROM restore_src.sqlite_master WHERE type = 'table'").all().map((r) => r.name)
++          );
+           db.exec("BEGIN");
+           for (const t of tables) {
++            if (!existing.has(t)) continue;
++            const mainCols = db.prepare(`PRAGMA main.table_info(${t})`).all().map((r) => r.name);
++            const srcCols = new Set(db.prepare(`PRAGMA restore_src.table_info(${t})`).all().map((r) => r.name));
++            const common = mainCols.filter((c) => srcCols.has(c));
++            if (!common.length) continue;
++            const colList = common.map((c) => `"${c}"`).join(", ");
+             db.exec(`DELETE FROM ${t}`);
+-            db.exec(`INSERT INTO ${t} SELECT * FROM restore_src.${t}`);
++            db.exec(`INSERT INTO ${t} (${colList}) SELECT ${colList} FROM restore_src.${t}`);
+           }
+           db.exec("COMMIT");
+         } catch (e) {
+@@ -4868,6 +5025,21 @@
+         } finally {
+           db.exec("DETACH DATABASE restore_src");
+         }
++        // 重新同步内存基线与统计窗口，避免下次轮询拿旧 seen 覆盖恢复后的数据
++        seen.clear();
++        loadSeen();
++        minuteAgg.clear();
++        alertCooldown.clear();
++        session.ledgerUp = 0;
++        session.ledgerDown = 0;
++        session.kernelUp = 0;
++        session.kernelDown = 0;
++        lastKernelUp = null;
++        lastKernelDown = null;
++        rateSamples.length = 0;
++        rate.up = 0;
++        rate.down = 0;
++        clearApiCache();
+         logEvent("system", `数据库已从 ${file} 恢复`);
+         return json(res, 200, { ok: true, file });
+       } catch (e) {
+@@ -5027,6 +5199,15 @@
+           db.prepare("DELETE FROM traffic_daily WHERE day = ?").run(day);
+           db.prepare("DELETE FROM kernel_day WHERE day = ?").run(day);
+           db.prepare("DELETE FROM conn_log WHERE day = ?").run(day);
++          const m = String(day).match(/^(\d{4})-(\d{2})-(\d{2})$/);
++          if (m) {
++            const startTs = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3])).getTime();
++            const endTs = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]) + 1).getTime();
++            const startMin = Math.floor(startTs / 60000);
++            const endMin = Math.floor(endTs / 60000);
++            db.prepare("DELETE FROM timeline WHERE minute >= ? AND minute < ?").run(startMin, endMin);
++            db.prepare("DELETE FROM minute_agg WHERE minute >= ? AND minute < ?").run(startMin, endMin);
++          }
+         } else {
+           db.exec("DELETE FROM traffic_daily; DELETE FROM timeline; DELETE FROM events; DELETE FROM conn_seen; DELETE FROM minute_agg; DELETE FROM kernel_day; DELETE FROM conn_log;");
+           seen.clear();
+@@ -5141,8 +5322,10 @@
+       if (!cfg.enabled || !cfg.targets.length) return;
+       const now = new Date();
+       const key = dayStr(now.getTime());
+-      if (now.getHours() !== cfg.hour || lastReportDay === key) return;
++      if (cfg.schedule === "weekly" && now.getDay() !== cfg.weekDay) return;
++      if (now.getHours() !== cfg.hour || lastReportDay === key || cfg.lastSentDay === key) return;
+       lastReportDay = key;
++      writeReports({ ...cfg, lastSentDay: key });
+       pushReport().catch((e) => console.error("定时报告推送失败：", e.message));
+     } catch { /* ignore */ }
+   }, 5 * 60 * 1000).unref();
+diff '--color=auto' -ruN '--exclude=__pycache__' '--exclude=*.pyc' repo_orig/web/src/exporters.js repo/traffic-dashboard-e4147fa137849f77c60eac26980064db687ba152/web/src/exporters.js
+--- a/web/src/exporters.js	2026-12-17 07:58:42.868331759 +0000
++++ b/web/src/exporters.js	2026-12-17 08:20:32.055158236 +0000
+@@ -87,10 +87,14 @@
+ 
+   const rows = [];
+   for (const r of s.days || []) rows.push(bytesRow(r.day, r.up, r.down, ["每日趋势"]));
+-  (s.hours || []).forEach((v, h) => rows.push(bytesRow(`${String(h).padStart(2, "0")}:00`, 0, v, ["分时段"])));
++  (s.hours || []).forEach((v, h) => {
++    const total = Number(v) || 0;
++    rows.push([`${String(h).padStart(2, "0")}:00`, "", "", total, fmtBytes(total), "分时段"]);
++  });
+   for (const row of s.heatmap || []) {
+     (row.hours || []).forEach((v, h) => {
+-      if (v > 0) rows.push(bytesRow(`${row.day} ${String(h).padStart(2, "0")}:00`, 0, v, ["热力图"]));
++      const total = Number(v) || 0;
++      if (total > 0) rows.push([`${row.day} ${String(h).padStart(2, "0")}:00`, "", "", total, fmtBytes(total), "热力图"]);
+     });
+   }
+   for (const r of s.procs || []) rows.push(bytesRow(r.proc, r.up, r.down, ["进程排行"]));

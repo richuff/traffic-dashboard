@@ -10,7 +10,9 @@ import os
 import re
 import socket
 import threading
+import time
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 import urllib.request
 from ctypes import wintypes
 
@@ -29,6 +31,7 @@ _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 _iphlpapi = ctypes.WinDLL("iphlpapi")
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 AF_INET = 2
+AF_INET6 = 23
 TCP_TABLE_OWNER_PID_ALL = 5
 
 
@@ -39,6 +42,19 @@ class _MIB_TCPROW_OWNER_PID(ctypes.Structure):
         ("dwLocalPort", wintypes.DWORD),
         ("dwRemoteAddr", wintypes.DWORD),
         ("dwRemotePort", wintypes.DWORD),
+        ("dwOwningPid", wintypes.DWORD),
+    ]
+
+
+class _MIB_TCP6ROW_OWNER_PID(ctypes.Structure):
+    _fields_ = [
+        ("ucLocalAddr", ctypes.c_ubyte * 16),
+        ("dwLocalScopeId", wintypes.DWORD),
+        ("dwLocalPort", wintypes.DWORD),
+        ("ucRemoteAddr", ctypes.c_ubyte * 16),
+        ("dwRemoteScopeId", wintypes.DWORD),
+        ("dwRemotePort", wintypes.DWORD),
+        ("dwState", wintypes.DWORD),
         ("dwOwningPid", wintypes.DWORD),
     ]
 
@@ -57,28 +73,42 @@ _kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
 _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
 
 _proc_cache = {}
+_proc_cache_lock = threading.Lock()
+_PROC_CACHE_TTL = 30.0
+_PROC_CACHE_MAX = 512
+_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="tl-capture")
 
 
-def _pid_for_port(port):
+def _pid_for_port_family(port, family, row_cls):
     size = wintypes.DWORD(0)
-    if _iphlpapi.GetExtendedTcpTable(None, ctypes.byref(size), False, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0) != 122:
+    if _iphlpapi.GetExtendedTcpTable(None, ctypes.byref(size), False, family, TCP_TABLE_OWNER_PID_ALL, 0) != 122:
         return 0
     buf = ctypes.create_string_buffer(size.value)
-    if _iphlpapi.GetExtendedTcpTable(buf, ctypes.byref(size), False, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0) != 0:
+    if _iphlpapi.GetExtendedTcpTable(buf, ctypes.byref(size), False, family, TCP_TABLE_OWNER_PID_ALL, 0) != 0:
         return 0
     count = ctypes.cast(buf, ctypes.POINTER(wintypes.DWORD)).contents.value
-    rows = ctypes.cast(ctypes.byref(buf, 4), ctypes.POINTER(_MIB_TCPROW_OWNER_PID * count)).contents
+    rows = ctypes.cast(ctypes.byref(buf, 4), ctypes.POINTER(row_cls * count)).contents
     for row in rows:
         if socket.ntohs(row.dwLocalPort & 0xFFFF) == port:
             return int(row.dwOwningPid)
     return 0
 
 
+def _pid_for_port(port):
+    pid = _pid_for_port_family(port, AF_INET, _MIB_TCPROW_OWNER_PID)
+    if pid:
+        return pid
+    return _pid_for_port_family(port, AF_INET6, _MIB_TCP6ROW_OWNER_PID)
+
+
 def _proc_info(pid):
     if not pid:
         return "", ""
-    if pid in _proc_cache:
-        return _proc_cache[pid]
+    now = time.monotonic()
+    with _proc_cache_lock:
+        cached = _proc_cache.get(pid)
+        if cached and now - cached[2] < _PROC_CACHE_TTL:
+            return cached[0], cached[1]
     name, path = "", ""
     handle = _kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
     if handle:
@@ -90,7 +120,14 @@ def _proc_info(pid):
                 name = os.path.basename(path)
         finally:
             _kernel32.CloseHandle(handle)
-    _proc_cache[pid] = (name, path)
+    with _proc_cache_lock:
+        if len(_proc_cache) >= _PROC_CACHE_MAX:
+            expired = [k for k, v in _proc_cache.items() if now - v[2] >= _PROC_CACHE_TTL]
+            for k in expired:
+                _proc_cache.pop(k, None)
+            if len(_proc_cache) >= _PROC_CACHE_MAX:
+                _proc_cache.clear()
+        _proc_cache[pid] = (name, path, now)
     return name, path
 
 
@@ -198,11 +235,13 @@ def _post(payload):
         pass
 
 
-def _handle(flow, payload):
-    if flow is not None and flow.request:
-        _post_body(payload["id"], "req", payload.pop("_reqFull", b""))
-    if flow is not None and flow.response:
-        _post_body(payload["id"], "resp", payload.pop("_respFull", b""))
+def _handle(payload):
+    req_full = payload.pop("_reqFull", b"")
+    resp_full = payload.pop("_respFull", b"")
+    if req_full:
+        _post_body(payload["id"], "req", req_full)
+    if resp_full:
+        _post_body(payload["id"], "resp", resp_full)
     _post(payload)
 
 
@@ -226,7 +265,7 @@ def response(flow: http.HTTPFlow) -> None:
     payload = {
         "id": flow.id,
         "ts": int((req.timestamp_start or 0) * 1000),
-        "method": "SSE" if is_sse else req.method,
+        "method": req.method,
         "scheme": req.scheme,
         "host": req.pretty_host,
         "port": req.port,
@@ -236,7 +275,7 @@ def response(flow: http.HTTPFlow) -> None:
         "contentType": resp_type,
         "reqSize": len(req.raw_content or b""),
         "respSize": len(resp.raw_content or b"") if resp else 0,
-        "duration": ((resp.timestamp_end or 0) - (req.timestamp_start or 0)) if resp else 0,
+        "duration": max(0.0, resp.timestamp_end - req.timestamp_start) if (resp and resp.timestamp_end and req.timestamp_start) else 0,
         "client": "%s:%s" % peer if peer else "",
         "reqHeaders": dict(req.headers),
         "respHeaders": dict(resp.headers) if resp else {},
@@ -254,7 +293,7 @@ def response(flow: http.HTTPFlow) -> None:
     payload["procPath"] = flow.metadata.get("tl_proc_path", "")
     if not payload["proc"]:
         _attach_process(payload, flow)
-    threading.Thread(target=_handle, args=(flow, payload), daemon=True).start()
+    _executor.submit(_handle, payload)
 
 
 def websocket_message(flow: http.HTTPFlow) -> None:
@@ -309,4 +348,4 @@ def websocket_message(flow: http.HTTPFlow) -> None:
     }
     if not payload["proc"]:
         _attach_process(payload, flow)
-    threading.Thread(target=_handle, args=(None, payload), daemon=True).start()
+    _executor.submit(_handle, payload)

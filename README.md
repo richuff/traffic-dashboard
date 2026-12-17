@@ -65,7 +65,7 @@ node server.js
   - `minute_agg` — 每分钟按 进程+域名 的聚合，异常检测的比对基准
   - `kernel_day` — 内核累计字节的当日增量，用来算采集覆盖率
 - `capture_flow` — 抓包记录（含 WS/SSE），正文大于 8 KB 的部分另存到 `capture/bodies/`
-- 采集间隔 2 秒，节点信息每 15 秒刷新一次。
+- 采集间隔默认 250 毫秒（可通过环境变量 `POLL_MS` 调整），节点信息每 15 秒刷新一次。
 - 流量按连接的 `id` 做差分累计，因此长连接的增量是准确的，不会重复计数。
 - 想清空重来：`curl -X POST http://127.0.0.1:7900/api/reset`
 
@@ -146,7 +146,7 @@ npm run build     # 输出到 ../public，替换线上静态文件
 
 数据库维护：
 
-- **备份**：`VACUUM INTO` 生成一致性快照，存到 `backups/traffic-YYYYMMDD-HHmmss.db`
+- **备份**：`VACUUM INTO` 生成一致性快照，存到 `backups/traffic-<毫秒时间戳>.db`
 - **恢复**：从备份列表点恢复；恢复前自动再备份一次，采用 ATTACH 事务逐表替换，不中断服务
 - **VACUUM**：在线整理 `traffic.db`，回收空间
 - **CSV 导出**：`traffic_daily` / `timeline` / `events` / `conn_log` / `capture_flow` 五张表全量导出（UTF-8 BOM）

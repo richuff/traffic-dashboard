@@ -87,10 +87,14 @@ export function exportStats(state) {
 
   const rows = [];
   for (const r of s.days || []) rows.push(bytesRow(r.day, r.up, r.down, ["每日趋势"]));
-  (s.hours || []).forEach((v, h) => rows.push(bytesRow(`${String(h).padStart(2, "0")}:00`, 0, v, ["分时段"])));
+  (s.hours || []).forEach((v, h) => {
+    const total = Number(v) || 0;
+    rows.push([`${String(h).padStart(2, "0")}:00`, "", "", total, fmtBytes(total), "分时段"]);
+  });
   for (const row of s.heatmap || []) {
     (row.hours || []).forEach((v, h) => {
-      if (v > 0) rows.push(bytesRow(`${row.day} ${String(h).padStart(2, "0")}:00`, 0, v, ["热力图"]));
+      const total = Number(v) || 0;
+      if (total > 0) rows.push([`${row.day} ${String(h).padStart(2, "0")}:00`, "", "", total, fmtBytes(total), "热力图"]);
     });
   }
   for (const r of s.procs || []) rows.push(bytesRow(r.proc, r.up, r.down, ["进程排行"]));
