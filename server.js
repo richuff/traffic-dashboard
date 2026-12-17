@@ -3551,7 +3551,7 @@ async function pushToHanami() {
         Authorization: `Bearer ${cfg.token}`,
       },
       body: JSON.stringify(body),
-      signal: AbortSignal.timeout(8000),
+      signal: AbortSignal.timeout(15000),
     });
     const text = await resp.text();
     let parsed = {};
@@ -3564,53 +3564,59 @@ async function pushToHanami() {
 }
 
 let serverInitialSynced = false;
+let serverSyncBusy = false;
 async function pushToServer(cfg = readHanamiCfg()) {
-  if (IS_SERVER || !cfg.serverUrl || !cfg.serverToken) return { ok: false, skipped: true };
-  const today = dayStr(Date.now());
-  const includeHistory = !serverInitialSynced;
-  const trafficDaily = includeHistory
-    ? db.prepare("SELECT day, proc, host, proxy, rule, rule_payload, network, up, down, hits, first_seen, last_seen FROM traffic_daily").all()
-    : db.prepare("SELECT day, proc, host, proxy, rule, rule_payload, network, up, down, hits, first_seen, last_seen FROM traffic_daily WHERE day = ?").all(today);
-  const startMin = Math.floor(new Date(today + "T00:00:00").getTime() / 60000);
-  const timeline = includeHistory
-    ? db.prepare("SELECT minute, up, down FROM timeline ORDER BY minute DESC LIMIT 20000").all()
-    : db.prepare("SELECT minute, up, down FROM timeline WHERE minute >= ?").all(startMin);
-  const kernelDays = includeHistory
-    ? db.prepare("SELECT day, up, down FROM kernel_day").all()
-    : db.prepare("SELECT day, up, down FROM kernel_day WHERE day = ?").all(today);
-  const connLog = db.prepare("SELECT id, day, proc, proc_path, host, dest_ip, dest_port, network, type, proxy, chains, rule, rule_payload, start, first_seen, last_seen, up, down FROM conn_log WHERE day = ? ORDER BY last_seen DESC LIMIT 120").all(today);
-  const events = db.prepare("SELECT ts, kind, message, detail FROM events ORDER BY ts DESC LIMIT 30").all();
+  if (IS_SERVER || !cfg.serverUrl || !cfg.serverToken || serverSyncBusy) return { ok: false, skipped: true };
+  serverSyncBusy = true;
+  try {
+    const today = dayStr(Date.now());
+    const includeHistory = !serverInitialSynced;
+    const trafficDaily = includeHistory
+      ? db.prepare("SELECT day, proc, host, proxy, rule, rule_payload, network, up, down, hits, first_seen, last_seen FROM traffic_daily").all()
+      : db.prepare("SELECT day, proc, host, proxy, rule, rule_payload, network, up, down, hits, first_seen, last_seen FROM traffic_daily WHERE day = ?").all(today);
+    const startMin = Math.floor(new Date(today + "T00:00:00").getTime() / 60000);
+    const timeline = includeHistory
+      ? db.prepare("SELECT minute, up, down FROM timeline ORDER BY minute DESC LIMIT 20000").all()
+      : db.prepare("SELECT minute, up, down FROM timeline WHERE minute >= ?").all(startMin);
+    const kernelDays = includeHistory
+      ? db.prepare("SELECT day, up, down FROM kernel_day").all()
+      : db.prepare("SELECT day, up, down FROM kernel_day WHERE day = ?").all(today);
+    const connLog = db.prepare("SELECT id, day, proc, proc_path, host, dest_ip, dest_port, network, type, proxy, chains, rule, rule_payload, start, first_seen, last_seen, up, down FROM conn_log WHERE day = ? ORDER BY last_seen DESC LIMIT 120").all(today);
+    const events = db.prepare("SELECT ts, kind, message, detail FROM events ORDER BY ts DESC LIMIT 30").all();
 
-  const resp = await fetch(cfg.serverUrl, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${cfg.serverToken}`,
-    },
-    body: JSON.stringify({
-      ts: Date.now(),
-      online: Boolean(state.online),
-      version: state.version || "",
-      lastError: state.lastError || null,
-      node: state.node || "",
-      groups: state.groups || [],
-      downRate: Math.round(Number(rate.down) || 0),
-      upRate: Math.round(Number(rate.up) || 0),
-      session: { ...session },
-      kernelUp: state.kernelUp || 0,
-      kernelDown: state.kernelDown || 0,
-      conns: (state.conns || []).slice(0, 300),
-      trafficDaily,
-      timeline,
-      kernelDays,
-      connLog,
-      events,
-    }),
-    signal: AbortSignal.timeout(10000),
-  });
-  if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-  serverInitialSynced = true;
-  return { ok: true };
+    const resp = await fetch(cfg.serverUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${cfg.serverToken}`,
+      },
+      body: JSON.stringify({
+        ts: Date.now(),
+        online: Boolean(state.online),
+        version: state.version || "",
+        lastError: state.lastError || null,
+        node: state.node || "",
+        groups: state.groups || [],
+        downRate: Math.round(Number(rate.down) || 0),
+        upRate: Math.round(Number(rate.up) || 0),
+        session: { ...session },
+        kernelUp: state.kernelUp || 0,
+        kernelDown: state.kernelDown || 0,
+        conns: (state.conns || []).slice(0, 300),
+        trafficDaily,
+        timeline,
+        kernelDays,
+        connLog,
+        events,
+      }),
+      signal: AbortSignal.timeout(includeHistory ? 45000 : 15000),
+    });
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    serverInitialSynced = true;
+    return { ok: true };
+  } finally {
+    serverSyncBusy = false;
+  }
 }
 
 const REPORTS_FILE = path.join(DATA_DIR, "reports.json");
@@ -5154,31 +5160,59 @@ const server = http.createServer(async (req, res) => {
       } catch { /* ignore */ }
     }, 30 * 60 * 1000).unref();
   } else {
-    // Hanami 定时上报 + 服务端实时同步
+    // Hanami 定时上报 + 服务端实时同步（带退避与错误节流）
     let lastHanamiPush = 0;
     let lastServerPush = 0;
+    let hanamiBackoffUntil = 0;
+    let serverBackoffUntil = 0;
+    let hanamiFailCount = 0;
+    let serverFailCount = 0;
+    const runHanami = () => {
+      pushToHanami()
+        .then((r) => { if (!r?.skipped) { hanamiFailCount = 0; hanamiBackoffUntil = 0; } })
+        .catch((e) => {
+          hanamiFailCount += 1;
+          const waitMs = Math.min(60000, 15000 * Math.pow(2, Math.min(hanamiFailCount - 1, 2)));
+          hanamiBackoffUntil = Date.now() + waitMs;
+          if (hanamiFailCount <= 2 || hanamiFailCount % 5 === 0) {
+            console.error(`Hanami 上报失败（第 ${hanamiFailCount} 次，${Math.round(waitMs / 1000)}s 后重试）：`, e.message);
+          }
+        });
+    };
+    const runServer = (cfg) => {
+      pushToServer(cfg)
+        .then((r) => { if (!r?.skipped) { serverFailCount = 0; serverBackoffUntil = 0; } })
+        .catch((e) => {
+          serverFailCount += 1;
+          const waitMs = Math.min(60000, 15000 * Math.pow(2, Math.min(serverFailCount - 1, 2)));
+          serverBackoffUntil = Date.now() + waitMs;
+          if (serverFailCount <= 2 || serverFailCount % 5 === 0) {
+            console.error(`服务端同步失败（第 ${serverFailCount} 次，${Math.round(waitMs / 1000)}s 后重试）：`, e.message);
+          }
+        });
+    };
     setTimeout(() => {
       const cfg = readHanamiCfg();
       if (cfg.enabled && cfg.url && cfg.token) {
         lastHanamiPush = Date.now();
-        pushToHanami().catch((e) => console.error("Hanami 上报失败：", e.message));
+        runHanami();
       }
       if (cfg.serverUrl && cfg.serverToken) {
         lastServerPush = Date.now();
-        pushToServer(cfg).catch((e) => console.error("服务端同步失败：", e.message));
+        runServer(cfg);
       }
     }, 3000).unref();
     setInterval(() => {
       try {
         const cfg = readHanamiCfg();
         const now = Date.now();
-        if (cfg.enabled && cfg.url && cfg.token && now - lastHanamiPush >= cfg.interval * 1000) {
+        if (cfg.enabled && cfg.url && cfg.token && now >= hanamiBackoffUntil && now - lastHanamiPush >= cfg.interval * 1000) {
           lastHanamiPush = now;
-          pushToHanami().catch((e) => console.error("Hanami 上报失败：", e.message));
+          runHanami();
         }
-        if (cfg.serverUrl && cfg.serverToken && now - lastServerPush >= 10000) {
+        if (cfg.serverUrl && cfg.serverToken && now >= serverBackoffUntil && now - lastServerPush >= 10000) {
           lastServerPush = now;
-          pushToServer(cfg).catch((e) => console.error("服务端同步失败：", e.message));
+          runServer(cfg);
         }
       } catch { /* ignore */ }
     }, 5000).unref();
