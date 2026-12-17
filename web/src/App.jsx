@@ -41,6 +41,7 @@ export default function App() {
   const [visited, setVisited] = useState(() => new Set([tab]));
   const [loginPwd, setLoginPwd] = useState("");
   const [loginRemember, setLoginRemember] = useState(true);
+  const [loginShowPwd, setLoginShowPwd] = useState(false);
   const [loginBusy, setLoginBusy] = useState(false);
   const [loginErr, setLoginErr] = useState("");
 
@@ -121,29 +122,60 @@ export default function App() {
     return (
       <>
         <Topbar theme={theme} applyTheme={store.applyTheme} data={data} offline={false} />
-        <main className="main-col" style={{ maxWidth: 420, margin: "72px auto", padding: "0 16px" }}>
-          <form className="rui-card panel" onSubmit={handleLogin}>
-            <div className="rui-card__header panel-head">
-              <div>
-                <h2 className="rui-card__title">Traffic Server 登录</h2>
-                <p className="panel-desc">请输入管理密码以查看流量台账与执行管理操作。</p>
+        <main className="auth-shell">
+          <form className="rui-card auth-card" onSubmit={handleLogin}>
+            <div className="auth-card__head">
+              <div className="auth-brand" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                  <rect x="3" y="11" width="18" height="11" rx="2.5" />
+                  <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+                </svg>
+              </div>
+              <div className="auth-card__titles">
+                <h1 className="auth-card__title">Traffic Server</h1>
+                <p className="auth-card__desc">请输入管理密码以查看流量台账与执行管理操作</p>
               </div>
             </div>
-            <div className="rui-card__body panel-body" style={{ display: "grid", gap: 12 }}>
-              <input
-                type="password"
-                className="rui-input"
-                placeholder="输入管理密码"
-                value={loginPwd}
-                onChange={(e) => setLoginPwd(e.target.value)}
-                autoFocus
-              />
-              <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13 }}>
-                <input type="checkbox" checked={loginRemember} onChange={(e) => setLoginRemember(e.target.checked)} />
-                记住登录状态（30 天）
+            <div className="auth-card__body">
+              <label className="auth-field">
+                <span className="auth-field__label">管理密码</span>
+                <div className="auth-input-wrap">
+                  <input
+                    type={loginShowPwd ? "text" : "password"}
+                    className="rui-input auth-input"
+                    placeholder="输入管理密码"
+                    value={loginPwd}
+                    onChange={(e) => setLoginPwd(e.target.value)}
+                    autoComplete="current-password"
+                    autoFocus
+                  />
+                  <button
+                    type="button"
+                    className="auth-eye"
+                    aria-label={loginShowPwd ? "隐藏密码" : "显示密码"}
+                    onClick={() => setLoginShowPwd((v) => !v)}
+                  >
+                    {loginShowPwd ? (
+                      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                        <path d="M17.94 17.94A10.94 10.94 0 0 1 12 20c-7 0-11-8-11-8a21.77 21.77 0 0 1 5.06-6.94" />
+                        <path d="M1 1l22 22" />
+                        <path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a21.8 21.8 0 0 1-3.17 4.5" />
+                      </svg>
+                    ) : (
+                      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                        <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" />
+                        <circle cx="12" cy="12" r="3" />
+                      </svg>
+                    )}
+                  </button>
+                </div>
               </label>
-              {loginErr ? <div style={{ color: "var(--rui-danger, #dc2626)", fontSize: 13 }}>{loginErr}</div> : null}
-              <button type="submit" className="rui-btn rui-btn--primary" disabled={loginBusy || !loginPwd}>
+              <label className="auth-remember">
+                <input type="checkbox" checked={loginRemember} onChange={(e) => setLoginRemember(e.target.checked)} />
+                <span>记住登录状态（30 天）</span>
+              </label>
+              {loginErr ? <div className="auth-error" role="alert">{loginErr}</div> : null}
+              <button type="submit" className="rui-btn rui-btn--primary auth-submit" disabled={loginBusy || !loginPwd}>
                 {loginBusy ? "登录中…" : "登录"}
               </button>
             </div>
