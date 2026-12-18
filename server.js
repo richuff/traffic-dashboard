@@ -635,6 +635,7 @@ async function poll() {
       lastNodeRefresh = 0;
       if (!wasOnline && state.pollCount > 1) {
         logEvent("system", "内核管道重新连接");
+        reapplyCustomRules().catch(() => {});
       }
     }
 
@@ -1161,10 +1162,18 @@ const PROXY_REG = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet 
 const PROXY_BACKUP_FILE = path.join(CAPTURE_DIR, "proxy-backup.json");
 const CERT_MARK_FILE = path.join(CAPTURE_DIR, "cert-installed.json");
 
+const CAPTURE_STATE_FILE = path.join(DATA_DIR, "capture-state.json");
+function readCapturePaused() {
+  try { return Boolean(JSON.parse(fs.readFileSync(CAPTURE_STATE_FILE, "utf8")).paused); } catch { return false; }
+}
+function writeCapturePaused(paused) {
+  try { fs.writeFileSync(CAPTURE_STATE_FILE, JSON.stringify({ paused: Boolean(paused) }), "utf8"); } catch { /* ignore */ }
+}
+
 const capture = {
   child: null,
   running: false,
-  paused: false,
+  paused: readCapturePaused(),
   startedAt: 0,
   python: "",
   mitmdump: "",
@@ -3041,6 +3050,44 @@ function currentProfile() {
  */
 
 const RUNTIME_CFG = path.join(CLASH_ROOT, "clash-verge.yaml");
+const CUSTOM_RULES_FILE = path.join(DATA_DIR, "custom-rules.json");
+
+function readCustomRules() {
+  try {
+    const arr = JSON.parse(fs.readFileSync(CUSTOM_RULES_FILE, "utf8"));
+    return Array.isArray(arr) ? arr.filter((x) => x && typeof x.rule === "string") : [];
+  } catch { return []; }
+}
+
+function writeCustomRules(list) {
+  try { fs.writeFileSync(CUSTOM_RULES_FILE, JSON.stringify(list, null, 2), "utf8"); } catch { /* ignore */ }
+}
+
+function recordCustomRule(action, rule, position = "top") {
+  const key = ruleCompareKey(rule);
+  const list = readCustomRules().filter((x) => ruleCompareKey(x.rule) !== key);
+  if (action === "add") list.push({ rule, position: position === "before-match" ? "before-match" : "top" });
+  writeCustomRules(list);
+}
+
+async function reapplyCustomRules() {
+  if (IS_SERVER) return;
+  const list = readCustomRules();
+  if (!list.length || !fs.existsSync(RUNTIME_CFG)) return;
+  let cfg = fs.readFileSync(RUNTIME_CFG, "utf8");
+  let added = 0;
+  for (const item of list) {
+    try {
+      const next = modifyRulesYaml(cfg, "add", item.rule, { position: item.position || "top" });
+      if (next !== cfg) { cfg = next; added += 1; }
+    } catch { /* 已存在或格式不匹配则跳过 */ }
+  }
+  if (!added) return;
+  fs.writeFileSync(RUNTIME_CFG + ".tmp", cfg, "utf8");
+  fs.renameSync(RUNTIME_CFG + ".tmp", RUNTIME_CFG);
+  await apiWrite("PUT", "/configs?force=true", { payload: cfg });
+  logEvent("system", `已自动恢复 ${added} 条持久化分流规则`);
+}
 
 function normalizeDomainRulePayload(raw) {
   let s = String(raw || "").trim();
@@ -4666,6 +4713,7 @@ const server = http.createServer(async (req, res) => {
       try {
         const body = await readJsonBody(req);
         capture.paused = Boolean(body.paused);
+        writeCapturePaused(capture.paused);
         return json(res, 200, await captureStatus());
       } catch (e) {
         return json(res, 500, { error: e.message });
@@ -4691,6 +4739,7 @@ const server = http.createServer(async (req, res) => {
             fs.writeFileSync(RUNTIME_CFG + ".tmp", next, "utf8");
             fs.renameSync(RUNTIME_CFG + ".tmp", RUNTIME_CFG);
             await apiWrite("PUT", "/configs?force=true", { payload: next });
+            recordCustomRule("add", rule, "top");
             applied.push(rule);
           } catch (e) {
             failed.push({ rule, error: e.message });
@@ -4827,6 +4876,7 @@ const server = http.createServer(async (req, res) => {
           fs.writeFileSync(RUNTIME_CFG, old, "utf8");
           throw new Error("内核重载失败，已还原配置：" + e.message);
         }
+        recordCustomRule(action, rule, position);
         logEvent("system", action === "add" ? `添加分流规则：${rule}` : `删除分流规则：${rule}`);
         const after = await apiGet("/rules");
         return json(res, 200, { ok: true, action, rule, rules: (after.rules || []).length });
@@ -5375,6 +5425,7 @@ const server = http.createServer(async (req, res) => {
         });
     };
     setTimeout(() => {
+      reapplyCustomRules().catch(() => {});
       const cfg = readHanamiCfg();
       if (cfg.enabled && cfg.url && cfg.token) {
         lastHanamiPush = Date.now();
