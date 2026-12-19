@@ -11,7 +11,7 @@ Double-click `start.cmd`; the browser opens <http://127.0.0.1:7900> automaticall
 Or from the command line:
 
 ```powershell
-cd D:\Mygit\traffic-dashboard
+cd path\to\traffic-dashboard
 node server.js
 ```
 
