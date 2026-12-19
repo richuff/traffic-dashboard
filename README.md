@@ -1,173 +1,173 @@
-# 流量转发台 · Traffic Ledger
+English | [简体中文](README.zh-CN.md)
 
-本机代理流量的实时观测台。它直连 Clash Verge（Mihomo）内核的 API，按 **进程 → 域名 → 规则 → 出口节点** 记录每一条连接，并累计成当日台账。
+# Traffic Ledger · Local Proxy Traffic Dashboard
 
-## 启动
+A real-time observability console for local proxy traffic. It talks directly to the Clash Verge (Mihomo) kernel API, records every connection as **process → domain → rule → exit node**, and accumulates them into a daily ledger.
 
-双击 `start.cmd`，浏览器会自动打开 <http://127.0.0.1:7900>。
+## Start
 
-也可以在命令行里：
+Double-click `start.cmd`; the browser opens <http://127.0.0.1:7900> automatically.
+
+Or from the command line:
 
 ```powershell
 cd D:\Mygit\traffic-dashboard
 node server.js
 ```
 
-关闭窗口即停止记录。已经写入 `traffic.db` 的历史数据不会丢。
+Closing the window stops recording. Historical data already written to `traffic.db` is kept.
 
-## 环境要求
+## Requirements
 
-- Node.js **22 或更高**（用了内置的 `node:sqlite`，服务端零第三方依赖，不需要 `npm install`）
-- 前端源码在 `web/`（Vite + React），已构建产物在 `public/`，日常运行无需安装前端依赖；只有改前端时才需要 `npm install`
-- Clash Verge 正在运行，并且内核处于工作状态
+- **Node.js 22 or newer** (uses the built-in `node:sqlite`; the server has zero third-party dependencies and needs no `npm install`)
+- Frontend source lives in `web/` (Vite + React); the built output is in `public/`, so no frontend dependencies are needed for normal use. Run `npm install` only when changing the frontend
+- Clash Verge must be running and its kernel active
 
-## 它记录什么
+## What it records
 
-| 标签 | 内容 |
+| Tab | Content |
 | --- | --- |
-| 转发链路 | 当前活跃连接，按 进程+域名+出口 聚合。链路末端是出口节点，显示「直连」说明这条流量没走代理 |
-| 进程 | 每个程序今日累计的上行/下行、涉及域名数、连接次数 |
-| 域名 | 每个目标域名今日累计消耗，来自哪些进程 |
-| 规则 | 哪条分流规则命中、落到了哪个出口。排查「为什么这个站没走代理」看这里 |
-| 统计 | 跨天趋势、时段热力图、进程/域名排行与出口分布，切换近 7 / 30 / 90 天、近一年 / 全部，含同比与工作日/周末对比 |
-| Clash | 内核状态、代理组链路、节点延迟、分流规则、脱敏配置与流量余额，支持按进程/域名设日限额；流量余额页可导入 iKuuu Cookie，打开页面自动每日签到 |
-| 台账 | 按 日/进程/域名/出口 聚合的原始记录，可按日期和关键词筛选 |
-| 抓包 | 临时开启 mitmproxy，查看 HTTP(S)/WebSocket/SSE 请求响应、重放请求、导出 HAR、从域名一键生成 Clash 规则 |
-| 运维 | 定时报告推送（Webhook/Telegram/Bark）、SQLite 备份/恢复/VACUUM/全量 CSV 导出 |
+| Forwarding chain | Currently active connections, aggregated by process + domain + exit. The end of the chain is the exit node; "Direct" means the traffic did not go through the proxy |
+| Processes | Each program's daily upload/download totals, number of domains involved and connection count |
+| Domains | Each destination domain's daily usage and which processes generated it |
+| Rules | Which routing rule matched and which exit it landed on. Use this to investigate "why isn't this site going through the proxy?" |
+| Stats | Cross-day trends, hourly/daily heatmap, process/domain rankings and exit distribution; switch between last 7 / 30 / 90 days or last year / all time, with year-over-year and weekday/weekend comparisons |
+| Clash | Kernel status, proxy group chain, node latency, routing rules, redacted config and traffic balance, with daily limits by process/domain; the Traffic Balance page can import iKuuu cookies and signs in automatically every day when opened |
+| Ledger | Raw aggregated records by day/process/domain/exit, filterable by date and keyword |
+| Capture | Temporarily starts mitmproxy to inspect HTTP(S)/WebSocket/SSE requests and responses, replay requests, export HAR and generate Clash rules from a domain in one click |
+| Ops | Scheduled report delivery (Webhook/Telegram/Bark), SQLite backup/restore/VACUUM and full CSV export |
 
-快捷键 `1`–`9` 切换标签，`/` 聚焦搜索，`Esc` 清空搜索。也可以直接用 `#procs`、`#hosts` 这样的锚点打开某一页。
+Keyboard shortcuts `1`–`9` switch tabs, `/` focuses search, and `Esc` clears search. You can also open a page directly with anchors such as `#procs` or `#hosts`.
 
-## 筛选
+## Filtering
 
-顶部工具栏对**所有标签页同时生效**：
+The top toolbar applies to **all tabs at once**:
 
-- **搜索框** — 同时匹配进程名、域名、出口节点、规则类型和匹配内容。输入即筛，防抖 240 ms。
-- **出口** — 全部 / 仅已代理 / 仅直连。
-- **规则** — 按命中的规则类型过滤，下拉项从实际数据里生成。
-- **日期** — 回看历史某一天。
-- **重置** — 一键清空以上所有条件。
+- **Search box** — matches process name, domain, exit node, rule type and rule content; filters as you type with a 240 ms debounce.
+- **Exit** — All / Proxied only / Direct only.
+- **Rule** — filters by matched rule type; options are generated from actual data.
+- **Date** — look back at a historical day.
+- **Reset** — clears all of the above in one click.
 
-筛选条件会写进地址栏，形如 `#records&q=googleapis&exit=proxied`，刷新或把链接发给别人都能还原现场。
+Filters are written into the URL, e.g. `#records&q=googleapis&exit=proxied`, so refreshing or sharing the link restores the exact view.
 
-几个顺手的跳转：点「进程」或「域名」表里的任意一行，会带着该进程名/域名跳到「台账」；点「规则」页的规则标签，会把该规则设为筛选条件再点一次取消。
+Handy shortcuts: clicking any row in the Processes or Domains table jumps to the Ledger filtered by that process/domain; clicking a rule tag on the Rules page sets that rule as a filter, and clicking it again clears it.
 
-注意右栏的**今日总量始终是全天数据**，不随筛选变化——它回答「今天用了多少」，筛选只改变下面列表的范围。当前筛选命中了多少，看列表上方的绿色提示条。
+Note that **today's total in the right sidebar is always the full day's data** and does not change with filters — it answers "how much was used today", while filters only narrow the lists below. The green hint above the list shows how many results match the current filter.
 
-「进程」和「域名」两页支持按 总量 / 下行 / 上行 / 次数 排序。
+The Processes and Domains pages can be sorted by total, download, upload or count.
 
-## 数据
+## Data
 
-- 数据库：`traffic.db`（SQLite，WAL 模式），六张表：
-  - `traffic_daily` — 按 日/进程/域名/出口 聚合的累计量
-  - `timeline` — 每分钟的上行/下行，用于趋势图
-  - `events` — 采集器启动、节点切换、流量异常等事件
-  - `conn_seen` — 每条连接的字节基线，重启后恢复，避免把历史字节重记一遍
-  - `minute_agg` — 每分钟按 进程+域名 的聚合，异常检测的比对基准
-  - `kernel_day` — 内核累计字节的当日增量，用来算采集覆盖率
-- `capture_flow` — 抓包记录（含 WS/SSE），正文大于 8 KB 的部分另存到 `capture/bodies/`
-- 采集间隔默认 250 毫秒（可通过环境变量 `POLL_MS` 调整），节点信息每 15 秒刷新一次。
-- 流量按连接的 `id` 做差分累计，因此长连接的增量是准确的，不会重复计数。
-- 想清空重来：`curl -X POST http://127.0.0.1:7900/api/reset`
+- Database: `traffic.db` (SQLite, WAL mode), with six tables:
+  - `traffic_daily` — accumulated totals by day/process/domain/exit
+  - `timeline` — per-minute upload/download for trend charts
+  - `events` — collector start, node switches, traffic anomalies and other events
+  - `conn_seen` — per-connection byte baseline so restarts do not re-count historical bytes
+  - `minute_agg` — per-minute aggregation by process + domain, used as the baseline for anomaly detection
+  - `kernel_day` — daily delta of the kernel's cumulative bytes, used to compute capture coverage
+- `capture_flow` — captured HTTP(S) flows (including WS/SSE); bodies larger than 8 KB are stored separately under `capture/bodies/`
+- Collection interval defaults to 250 ms (adjustable via the `POLL_MS` environment variable); node information refreshes every 15 seconds.
+- Traffic is accumulated by diffing each connection's `id`, so long-lived connections are counted accurately without duplicates.
+- To reset: `curl -X POST http://127.0.0.1:7900/api/reset`
 
-## 流量告警
+## Traffic alerts
 
-某个 进程+域名 在当前分钟的流量，超过它前 5 分钟均值的 4 倍、且本分钟至少 8 MB 时，右栏「事件」里会出现一条红色告警，标题旁的红色徽标显示今日告警条数。
+When a process + domain's traffic in the current minute exceeds 4× its previous 5-minute average, and the current minute is at least 8 MB, a red alert appears in the right sidebar's Events panel, and a red badge next to the title shows today's alert count.
 
-同一个对象 10 分钟内不重复告警，避免刷屏。触发条件是**相对自己的历史**，所以一个平时安静的程序突然跑起来会报，一个本来就很忙的程序匀速跑不会报。
+The same object is not alerted again within 10 minutes to avoid noise. The trigger is **relative to its own history**, so a normally quiet program suddenly bursting will alert, while a busy program running steadily will not.
 
-## 采集覆盖率
+## Capture coverage
 
-2 秒轮询有个固有盲区：在这 2 秒内建立又关闭的连接，字节数根本来不及被看到。这部分流量不会凭空消失，所以右栏专门有一块「采集覆盖率」把它摊开讲清楚：
+A 2-second polling loop has an inherent blind spot: connections that open and close within those 2 seconds are never seen. That traffic does not vanish, so the right sidebar has a **Capture coverage** block that explains it:
 
-- **本次内核 / 本次台账** — 本次运行以来，内核实际跑的和台账记到的
-- **未归因** — 两者差额，就是漏掉的秒级短连接
-- **覆盖率** — 台账 / 内核。绿色 ≥95%，琥珀 ≥80%，红色更低
+- **Kernel (this run) / Ledger (this run)** — what the kernel actually moved versus what the ledger recorded since this run started
+- **Unattributed** — the difference, i.e. missed sub-second connections
+- **Coverage** — ledger / kernel. Green ≥95%, amber ≥80%, red below that
 
-这个数字只比「同一段时间」，不跟历史总量混在一起——否则内核重启归零或台账含旧数据都会让它变成假的 100%。
+This number only compares the same time range and never mixes with historical totals — otherwise a kernel restart resetting to zero or old data in the ledger would produce a fake 100%.
 
-## 界面
+## Interface
 
-界面基于 [richuff-ui](https://github.com/richuff/richuff-ui) 的设计系统：靛蓝品牌色、发丝级边框、卡片化面板、统一的间距与动效节奏。前端已整体迁移到 **Vite + React**，后端 API、SQLite 数据与哈希路由格式保持不变。
+The UI uses the [richuff-ui](https://github.com/richuff/richuff-ui) design system: indigo brand color, hairline borders, card-based panels, consistent spacing and motion. The frontend has been fully migrated to **Vite + React**; the backend API, SQLite data and hash routing format stay unchanged.
 
-目录结构：
+Directory layout:
 
-- `web/` — 前端源码与构建配置（Vite + React）
-  - `src/App.jsx`、`src/store.js` — 布局、哈希路由、轮询与全局状态
-  - `src/pages/` — 9 个视图：链路 / 进程 / 域名 / 规则 / 统计 / Clash / 台账 / 抓包 / 运维
-  - `src/components/` — 顶栏、侧栏、抽屉、图表与基础组件
-  - `src/styles.css` — richuff-ui 没覆盖的部分：页面栅格、转发链路行、迷你流量条、响应式断点
-  - `src/vendor/richuff-ui/` — 以 vendor 形式保留的 `richuff-ui.css`、vanilla 组件与 Lucide 图标注册表
-- `public/` — 构建产物，`server.js` 直接静态托管，目录内文件不要手改
+- `web/` — frontend source and build config (Vite + React)
+  - `src/App.jsx`, `src/store.js` — layout, hash routing, polling and global state
+  - `src/pages/` — 9 views: Chain / Processes / Domains / Rules / Stats / Clash / Ledger / Capture / Ops
+  - `src/components/` — top bar, sidebar, drawers, charts and base components
+  - `src/styles.css` — what richuff-ui does not cover: page grid, forwarding-chain rows, mini traffic bars, responsive breakpoints
+  - `src/vendor/richuff-ui/` — vendored `richuff-ui.css`, vanilla components and Lucide icon registry
+- `public/` — build output served statically by `server.js`; do not edit files there by hand
 
-前端开发：
+Frontend development:
 
 ```powershell
 cd web
-npm install       # 仅首次
-npm run dev       # http://localhost:5173，/api 自动代理到 127.0.0.1:7900
-npm run build     # 输出到 ../public，替换线上静态文件
+npm install       # first time only
+npm run dev       # http://localhost:5173, /api proxies to 127.0.0.1:7900
+npm run build     # outputs to ../public, replacing the live static files
 ```
 
-快捷键 `1`–`9` 切换九个视图，`/` 聚焦顶部搜索，`Esc` 清空搜索并关闭抽屉；也可以直接用 `#procs`、`#hosts` 等锚点跳到某一页。
+## Content capture (mitmproxy)
 
-## 内容抓包（mitmproxy）
+The Capture page temporarily enables mitmproxy as the system proxy to decrypt HTTPS for troubleshooting. Clicking "Install mitmproxy" runs `pip install mitmproxy`; on first launch a root certificate is generated, which you must download from the page and trust in the system certificate manager before HTTPS can be decrypted.
 
-抓包页通过本机 mitmproxy 作为系统代理解密 HTTPS，用于临时排障。点「一键安装 mitmproxy」会调用 `pip install mitmproxy`；首次启动会生成根证书，需在页面里点击下载并在系统证书管理器里信任，才能解密 HTTPS。
+**What it captures**: traffic that goes through the system HTTP/HTTPS proxy, including request/response headers and bodies, WebSocket messages and SSE streams. The capture list supports filtering by keyword, domain, process, method, status code, response size and duration, plus "4xx/5xx only", "hide static resources" and "favorites only". It supports request replay (change method/URL/headers/body), batch delete/favorite, HAR export and one-click Clash routing rules from a domain.
 
-**能抓到什么**：走系统 HTTP/HTTPS 代理的流量，包括请求/响应头与正文、WebSocket 消息、SSE 流。抓包列表支持关键词、域名、进程、方法、状态码、响应大小、耗时过滤，以及「只看 4xx/5xx」「隐藏静态资源」「只看收藏」。支持请求重放（可改方法/URL/头/正文）、批量删除/收藏、导出 HAR、从域名一键生成 Clash 分流规则。
+**What it cannot capture**:
 
-**抓不到什么**：
+- Apps using certificate pinning, such as most banking/payment apps and some desktop clients
+- Traffic that bypasses the system proxy, such as direct TUN mode, clients with hard-coded proxies, or QUIC/HTTP3
+- Loopback (`127.0.0.1`) traffic, which does not go through the system proxy by default
 
-- 使用证书固定（certificate pinning）的应用，如多数银行/支付 App、部分桌面客户端
-- 不走系统代理的流量，例如直连 TUN 模式、硬编码代理的客户端、QUIC/HTTP3
-- 本地回环（127.0.0.1）流量默认不经过系统代理
+**Risks and uninstall**: capture decrypts HTTPS in plaintext; if the root certificate leaks, others can perform man-in-the-middle attacks. Enable it only temporarily for troubleshooting and always click "Stop capture" when done (this also turns off the system proxy and removes certificate trust). To remove completely: `pip uninstall mitmproxy` and delete the `mitmproxy` root certificate in the system certificate manager.
 
-**风险与卸载**：抓包会解密 HTTPS 明文，根证书一旦泄露可被他人中间人攻击。仅在排障时临时开启，结束务必点「停止抓包」（会同时关闭系统代理并清除证书信任）。要彻底卸载：`pip uninstall mitmproxy`，并在系统证书管理器中删除 `mitmproxy` 根证书。
+"Pause recording" only stops adding new requests to the database; it does not turn off the system proxy or close current connections. It is useful when you want to keep the page state but temporarily stop recording traffic.
 
-「暂停录制」只停止新请求入库，不关闭系统代理、不断开当前连接；适合保留页面状态但暂时不想记流的场景。
+## iKuuu daily check-in
 
-## iKuuu 每日签到
+Subscription links contain only traffic information and cannot be used to check in. On the **Clash → Traffic balance** page, click "Check-in settings" and fill in the iKuuu login cookie fields (stored locally in `checkin.json`, never uploaded). After that, each time the Traffic balance page is opened it checks in automatically once: it skips if today's check-in already succeeded, and shows the reason on the page if it failed. You can also trigger it manually from the settings drawer.
 
-订阅链接本身只有流量信息，无法据此签到。在「Clash → 流量余额」页点「设置签到」，填写 iKuuu 登录 Cookie 的各个字段（本机保存到 `checkin.json`，不会上传）。之后每次打开「流量余额」页会自动签到一次：当天已成功则跳过，失败会在页面上提示原因。也可以在设置抽屉里点「立即签到」手动触发。
+- Input: the drawer splits the cookie into 7 fields — `email` / `uid` / `key` / `ip` / `expire_in` / `PHPSESSID` / `session_version` — marked Required/Optional, with a live hint at the bottom showing what is missing
+- Lazy mode: paste the whole cookie row copied from DevTools into "Paste full cookie row here" and click "Split and fill"; recognized keys are distributed to their fields (unknown keys are kept in `__extra` and submitted together). Pressing Enter also splits
+- `key` and `PHPSESSID` are displayed as passwords by default; check "Show key / PHPSESSID" to reveal them
+- `email` is URL-encoded in the cookie (`%40` = `@`); the input shows it readably and encodes it again on save
+- **Required fields are `uid` / `key` / `ip` / `expire_in`**; `expire_in` is the most important (missing it keeps redirecting to the login page). `email` / `PHPSESSID` / `session_version` may be left empty
+- Saving runs a login check immediately and shows "Login check: passed / failed / temporarily unavailable + reason"; missing fields are named explicitly
+- Judgement is based on the real check-in API response: a single domain redirecting to the login page is not treated immediately as "expired"; the last successful domain is preferred, network jitter retries automatically and reports "temporarily unavailable" instead of "not logged in". "Already checked in" counts as success (e.g. `{"ret":0,"msg":"您似乎已经签到过了..."}`)
+- If you already checked in manually on the website, click "I already checked in on the website" in the settings drawer so today's automatic check-in is skipped
+- API: `GET /api/checkin` (status, includes `cookieFields` / `cookieFieldMeta`), `GET /api/checkin?auto=1` (triggered when opening the page), `POST /api/checkin` (`action=save` with `fields`, multiple fields, or a full `cookie` string; also `probe|clear|run|mark-done`)
 
-- 填写方式：抽屉里按字段拆成 7 个输入框 —— `email` / `uid` / `key` / `ip` / `expire_in` / `PHPSESSID` / `session_version`，带「必填」「可选」标记，底部实时提示还缺哪些
-- 懒人模式：上方「把整行 Cookie 粘到这里」支持粘贴 F12 里复制的整行 Cookie，点「拆分填入」自动分配到各栏（不认识的键保留在 `__extra` 里一起提交）；也支持回车直接拆分
-- `key` 与 `PHPSESSID` 默认以密码形式显示，勾选「显示 key / PHPSESSID 明文」可查看
-- `email` 在 Cookie 里是 URL 编码的（`%40` 即 `@`），输入框里显示可读形式，保存时自动编码回去
-- **必填是 `uid` / `key` / `ip` / `expire_in`**，其中 `expire_in` 最关键（缺它会一直跳登录页）；`email` / `PHPSESSID` / `session_version` 可留空
-- 保存时立即做一次登录校验，并显示「登录校验：通过 / 未通过 / 暂时无法校验 + 原因」，缺字段会直接点名
-- 判断以真实签到接口的响应为准：单个域名跳登录页不会立刻判「过期」，会优先复用上次成功的域名，网络抖动会自动重试并归为「暂时无法校验」而不是「未登录」；「已签到」按成功处理（例如 `{"ret":0,"msg":"您似乎已经签到过了..."}`）
-- 若你已在网站手动签到，也可在签到设置抽屉点「我已在网站签到」，当天自动签到会跳过
-- 接口：`GET /api/checkin`（状态，含 `cookieFields` / `cookieFieldMeta`）、`GET /api/checkin?auto=1`（打开页时触发）、`POST /api/checkin`（`action=save`（`fields` 或多字段或 `cookie` 整串均可）`|probe|clear|run|mark-done`）
+## Scheduled reports and database maintenance
 
-## 定时报告与数据库维护
+The Ops page configures daily/weekly scheduled reports with a 7- or 30-day period, delivered to Webhook / Telegram Bot / Bark. Reports include total traffic, upload/download, top processes/domains and exit distribution. Configuration is stored in `reports.json`; click "Preview push now" at any time.
 
-「运维」页可配置每日/每周定时报告，统计周期 7 或 30 天，推送到 Webhook / Telegram Bot / Bark。报告内容包含总量、上行/下行、Top 进程/域名、出口分布。配置保存在 `reports.json`，可随时点「立即推送预览」。
+Database maintenance:
 
-数据库维护：
+- **Backup**: `VACUUM INTO` creates a consistent snapshot at `backups/traffic-<ms-timestamp>.db`
+- **Restore**: pick a backup from the list; a fresh backup is taken automatically before restoring, and tables are replaced transactionally via ATTACH without interrupting the service
+- **VACUUM**: compacts `traffic.db` online to reclaim space
+- **CSV export**: full export of five tables — `traffic_daily` / `timeline` / `events` / `conn_log` / `capture_flow` (UTF-8 BOM)
 
-- **备份**：`VACUUM INTO` 生成一致性快照，存到 `backups/traffic-<毫秒时间戳>.db`
-- **恢复**：从备份列表点恢复；恢复前自动再备份一次，采用 ATTACH 事务逐表替换，不中断服务
-- **VACUUM**：在线整理 `traffic.db`，回收空间
-- **CSV 导出**：`traffic_daily` / `timeline` / `events` / `conn_log` / `capture_flow` 五张表全量导出（UTF-8 BOM）
+## How it connects to the kernel
 
-## 它是怎么连上内核的
-
-Clash Verge 默认**不开**外部控制器端口（`enable_external_controller: false`），内核 API 只通过 Windows 命名管道暴露。所以这里不用 HTTP over TCP，而是用 `http.request({ socketPath })` 直接走管道：
+Clash Verge does **not** enable the external controller port by default (`enable_external_controller: false`); the kernel API is exposed only through a Windows named pipe. This tool therefore does not use HTTP over TCP, but `http.request({ socketPath })` directly over the pipe:
 
 ```
 \\.\pipe\verge-mihomo-production-<hash>
 ```
 
-管道名在启动时动态扫描 `\\.\pipe\` 目录，优先取带 `production` 的那个（服务模式下是这个名字，非服务模式是 `verge-mihomo-sidecar-release-*`）。API secret 从 Verge 配置里读取。
+The pipe name is discovered dynamically by scanning `\\.\pipe\` at startup, preferring the one containing `production` (in service mode this is the name; in non-service mode it is `verge-mihomo-sidecar-release-*`). The API secret is read from the Verge configuration.
 
-## 排查
+## Troubleshooting
 
-**页面显示「内核断开」**
-Verge 没运行，或者内核刚重启、管道名变了。采集器每 2 秒重试，Verge 恢复后会自动接上。
+**The page shows "Kernel disconnected"**
+Verge is not running, or the kernel just restarted and the pipe name changed. The collector retries every 2 seconds and reconnects automatically once Verge is back.
 
-**某个程序明明在联网，这里却看不到**
-如果它走的是 TUN 直连且没有经过内核的 connections 接口，就不会出现。正常代理流量都会出现。
+**A program is clearly online but does not appear here**
+If it uses TUN direct connections that do not pass through the kernel's connections API, it will not appear. Normal proxied traffic always appears.
 
-**想知道某个站为什么没走代理**
-去「规则」标签，找那条 `Match` 兜底的记录——落到 `DIRECT` 的就是漏网之鱼。要让它走代理，在 Verge 的 `profiles\Script.js` 白名单里加上对应的进程名。
+**Want to know why a site is not using the proxy**
+Open the Rules tab and find the fallback `Match` record — one landing on `DIRECT` is the leaked traffic. To proxy it, add the process name to the whitelist in Verge's `profiles\Script.js`.
