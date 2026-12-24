@@ -4066,7 +4066,7 @@ async function buildRuleDetail() {
     miss: (x.extra && x.extra.missCount) || 0,
     disabled: !!(x.extra && x.extra.disabled),
   }));
-  rules.sort((a, b) => b.hit - a.hit);
+  // 保持内核原始匹配顺序（优先级从上到下）；需要按命中排序时由前端表头切换
   return { rules, total: rules.length };
 }
 
