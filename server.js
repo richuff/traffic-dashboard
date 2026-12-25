@@ -12,6 +12,7 @@ const net = require("net");
 const tls = require("tls");
 const os = require("os");
 const crypto = require("crypto");
+const zlib = require("zlib");
 const { spawn, execFile, execFileSync } = require("child_process");
 const { DatabaseSync } = require("node:sqlite");
 
@@ -954,10 +955,10 @@ function buildSnapshot(day, opts = {}) {
   const gapTotal = Math.max(0, sessKernel - sessLedger);
 
   const now = Date.now();
-  const stale = IS_SERVER && (!state.lastPoll || now - state.lastPoll > 90 * 1000);
+  const stale = IS_SERVER && (!state.lastPoll || now - state.lastPoll > 180 * 1000);
   const effectiveOnline = stale ? false : state.online;
   const effectiveError = stale
-    ? (state.lastPoll ? "本地客户端离线（超过 90 秒未同步）" : "等待本地客户端同步")
+    ? (state.lastPoll ? "本地客户端离线（超过 3 分钟未同步）" : "等待本地客户端同步")
     : state.lastError;
   const effectiveConns = stale ? [] : state.conns;
 
@@ -3673,55 +3674,59 @@ async function pushToHanami() {
 }
 
 let serverInitialSynced = false;
+let lastFullServerSync = 0;
 let serverSyncBusy = false;
 async function pushToServer(cfg = readHanamiCfg()) {
   if (IS_SERVER || !cfg.serverUrl || !cfg.serverToken || serverSyncBusy) return { ok: false, skipped: true };
   serverSyncBusy = true;
   try {
-    const today = dayStr(Date.now());
+    const now = Date.now();
+    const today = dayStr(now);
     const includeHistory = !serverInitialSynced;
-    const trafficDaily = includeHistory
-      ? db.prepare("SELECT day, proc, host, proxy, rule, rule_payload, network, up, down, hits, first_seen, last_seen FROM traffic_daily").all()
-      : db.prepare("SELECT day, proc, host, proxy, rule, rule_payload, network, up, down, hits, first_seen, last_seen FROM traffic_daily WHERE day = ?").all(today);
-    const startMin = Math.floor(new Date(today + "T00:00:00").getTime() / 60000);
-    const timeline = includeHistory
-      ? db.prepare("SELECT minute, up, down FROM timeline ORDER BY minute DESC LIMIT 20000").all()
-      : db.prepare("SELECT minute, up, down FROM timeline WHERE minute >= ?").all(startMin);
-    const kernelDays = includeHistory
-      ? db.prepare("SELECT day, up, down FROM kernel_day").all()
-      : db.prepare("SELECT day, up, down FROM kernel_day WHERE day = ?").all(today);
-    const connLog = db.prepare("SELECT id, day, proc, proc_path, host, dest_ip, dest_port, network, type, proxy, chains, rule, rule_payload, start, first_seen, last_seen, up, down FROM conn_log WHERE day = ? ORDER BY last_seen DESC LIMIT 120").all(today);
-    const events = db.prepare("SELECT ts, kind, message, detail FROM events ORDER BY ts DESC LIMIT 30").all();
+    const includeFull = includeHistory || now - lastFullServerSync >= 60000;
+    const payload = {
+      ts: now,
+      online: Boolean(state.online),
+      version: state.version || "",
+      lastError: state.lastError || null,
+      node: state.node || "",
+      groups: state.groups || [],
+      downRate: Math.round(Number(rate.down) || 0),
+      upRate: Math.round(Number(rate.up) || 0),
+      session: { ...session },
+      kernelUp: state.kernelUp || 0,
+      kernelDown: state.kernelDown || 0,
+      conns: (state.conns || []).slice(0, includeFull ? 300 : 120),
+    };
+    if (includeFull) {
+      payload.trafficDaily = includeHistory
+        ? db.prepare("SELECT day, proc, host, proxy, rule, rule_payload, network, up, down, hits, first_seen, last_seen FROM traffic_daily").all()
+        : db.prepare("SELECT day, proc, host, proxy, rule, rule_payload, network, up, down, hits, first_seen, last_seen FROM traffic_daily WHERE day = ?").all(today);
+      const startMin = Math.floor(new Date(today + "T00:00:00").getTime() / 60000);
+      payload.timeline = includeHistory
+        ? db.prepare("SELECT minute, up, down FROM timeline ORDER BY minute DESC LIMIT 20000").all()
+        : db.prepare("SELECT minute, up, down FROM timeline WHERE minute >= ?").all(startMin);
+      payload.kernelDays = includeHistory
+        ? db.prepare("SELECT day, up, down FROM kernel_day").all()
+        : db.prepare("SELECT day, up, down FROM kernel_day WHERE day = ?").all(today);
+      payload.connLog = db.prepare("SELECT id, day, proc, proc_path, host, dest_ip, dest_port, network, type, proxy, chains, rule, rule_payload, start, first_seen, last_seen, up, down FROM conn_log WHERE day = ? ORDER BY last_seen DESC LIMIT 120").all(today);
+      payload.events = db.prepare("SELECT ts, kind, message, detail FROM events ORDER BY ts DESC LIMIT 30").all();
+    }
 
+    const gzBody = zlib.gzipSync(JSON.stringify(payload));
     const resp = await fetch(cfg.serverUrl, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
+        "Content-Encoding": "gzip",
         Authorization: `Bearer ${cfg.serverToken}`,
       },
-      body: JSON.stringify({
-        ts: Date.now(),
-        online: Boolean(state.online),
-        version: state.version || "",
-        lastError: state.lastError || null,
-        node: state.node || "",
-        groups: state.groups || [],
-        downRate: Math.round(Number(rate.down) || 0),
-        upRate: Math.round(Number(rate.up) || 0),
-        session: { ...session },
-        kernelUp: state.kernelUp || 0,
-        kernelDown: state.kernelDown || 0,
-        conns: (state.conns || []).slice(0, 300),
-        trafficDaily,
-        timeline,
-        kernelDays,
-        connLog,
-        events,
-      }),
-      signal: AbortSignal.timeout(includeHistory ? 45000 : 15000),
+      body: gzBody,
+      signal: AbortSignal.timeout(includeHistory ? 60000 : 30000),
     });
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-    serverInitialSynced = true;
+    if (includeHistory) serverInitialSynced = true;
+    if (includeFull) lastFullServerSync = Date.now();
     return { ok: true };
   } finally {
     serverSyncBusy = false;
@@ -3965,7 +3970,7 @@ function localUsage() {
 }
 
 async function buildClashStatus() {
-  const stale = IS_SERVER && (!state.lastPoll || Date.now() - state.lastPoll > 90 * 1000);
+  const stale = IS_SERVER && (!state.lastPoll || Date.now() - state.lastPoll > 180 * 1000);
   const out = {
     online: stale ? false : state.online,
     stale,
@@ -3973,7 +3978,7 @@ async function buildClashStatus() {
     localOnly: IS_SERVER,
     version: state.version,
     lastError: stale
-      ? (state.lastPoll ? "本地客户端离线（超过 90 秒未同步）" : "等待本地客户端同步")
+      ? (state.lastPoll ? "本地客户端离线（超过 3 分钟未同步）" : "等待本地客户端同步")
       : state.lastError,
     pipe: IS_SERVER ? null : pipeName,
     tun: null,
@@ -4171,13 +4176,14 @@ const PUBLIC_ROOT = path.resolve(PUBLIC);
 
 function readJsonBody(req, maxBytes = 16 * 1024) {
   return new Promise((resolve, reject) => {
-    let body = "";
+    const isGzip = String(req.headers["content-encoding"] || "").toLowerCase().includes("gzip");
+    const chunks = [];
     let size = 0;
     let aborted = false;
-    req.setEncoding("utf8");
     req.on("data", (chunk) => {
       if (aborted) return;
-      size += Buffer.byteLength(chunk);
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      size += buf.length;
       if (size > maxBytes) {
         aborted = true;
         const err = new Error("请求体过大");
@@ -4186,17 +4192,29 @@ function readJsonBody(req, maxBytes = 16 * 1024) {
         req.destroy();
         return;
       }
-      body += chunk;
+      chunks.push(buf);
     });
     req.on("end", () => {
       if (aborted) return;
-      try {
-        resolve(JSON.parse(body || "{}"));
-      } catch {
-        const err = new Error("无效的 JSON 请求体");
-        err.statusCode = 400;
-        reject(err);
-      }
+      const raw = Buffer.concat(chunks);
+      const parseBuf = (b) => {
+        try {
+          resolve(JSON.parse(b.toString("utf8") || "{}"));
+        } catch {
+          const err = new Error("无效的 JSON 请求体");
+          err.statusCode = 400;
+          reject(err);
+        }
+      };
+      if (!isGzip || raw.length === 0) return parseBuf(raw);
+      zlib.gunzip(raw, { maxOutputLength: maxBytes }, (err, out) => {
+        if (err) {
+          const e = new Error(err.code === "ERR_BUFFER_TOO_LARGE" ? "请求体过大" : "无效的 gzip 请求体");
+          e.statusCode = err.code === "ERR_BUFFER_TOO_LARGE" ? 413 : 400;
+          return reject(e);
+        }
+        parseBuf(out);
+      });
     });
     req.on("error", (err) => {
       if (!aborted) reject(err);
@@ -5417,7 +5435,7 @@ const server = http.createServer(async (req, res) => {
         .then((r) => { if (!r?.skipped) { serverFailCount = 0; serverBackoffUntil = 0; } })
         .catch((e) => {
           serverFailCount += 1;
-          const waitMs = Math.min(60000, 15000 * Math.pow(2, Math.min(serverFailCount - 1, 2)));
+          const waitMs = Math.min(30000, 10000 * Math.pow(2, Math.min(serverFailCount - 1, 2)));
           serverBackoffUntil = Date.now() + waitMs;
           if (serverFailCount <= 2 || serverFailCount % 5 === 0) {
             console.error(`服务端同步失败（第 ${serverFailCount} 次，${Math.round(waitMs / 1000)}s 后重试）：`, e.message);
@@ -5444,7 +5462,7 @@ const server = http.createServer(async (req, res) => {
           lastHanamiPush = now;
           runHanami();
         }
-        if (cfg.serverUrl && cfg.serverToken && now >= serverBackoffUntil && now - lastServerPush >= 10000) {
+        if (cfg.serverUrl && cfg.serverToken && now >= serverBackoffUntil && now - lastServerPush >= 15000) {
           lastServerPush = now;
           runServer(cfg);
         }
