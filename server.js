@@ -3913,7 +3913,10 @@ async function fetchSubscriptionInfo(url) {
       headers: { "User-Agent": "clash-verge/v1.19" },
       signal: AbortSignal.timeout(8000),
     });
-    if (!res.ok) return { error: "HTTP " + res.status };
+    if (!res.ok) {
+      try { if (res.body) await res.body.cancel(); } catch { /* ignore */ }
+      return { error: "HTTP " + res.status };
+    }
 
     const headerInfo = parseUserinfoHeader(res.headers.get("subscription-userinfo"));
     if (headerInfo) {
@@ -4356,6 +4359,12 @@ function ingestSnapshot(body) {
 const loginFailures = new Map();
 const LOGIN_MAX_FAILS = 10;
 const LOGIN_WINDOW_MS = 15 * 60 * 1000;
+setInterval(() => {
+  const now = Date.now();
+  for (const [ip, rec] of loginFailures) {
+    if (!rec || now - rec.firstAt >= LOGIN_WINDOW_MS) loginFailures.delete(ip);
+  }
+}, 5 * 60 * 1000).unref();
 
 function isLocalOriginAllowed(req) {
   const origin = req.headers.origin;
