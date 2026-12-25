@@ -9,6 +9,11 @@ subscription.json
 checkin.json
 reports.json
 hanami.json
+custom-rules.json
+
+# 环境变量与密钥文件
+.env*
+!.env.example
 
 # 截图与临时产物
 _shots/
