@@ -955,10 +955,10 @@ function buildSnapshot(day, opts = {}) {
   const gapTotal = Math.max(0, sessKernel - sessLedger);
 
   const now = Date.now();
-  const stale = IS_SERVER && (!state.lastPoll || now - state.lastPoll > 180 * 1000);
+  const stale = IS_SERVER && (!state.lastPoll || now - state.lastPoll > 240 * 1000);
   const effectiveOnline = stale ? false : state.online;
   const effectiveError = stale
-    ? (state.lastPoll ? "本地客户端离线（超过 3 分钟未同步）" : "等待本地客户端同步")
+    ? (state.lastPoll ? "本地客户端离线（超过 4 分钟未同步）" : "等待本地客户端同步")
     : state.lastError;
   const effectiveConns = stale ? [] : state.conns;
 
@@ -3724,7 +3724,8 @@ async function pushToServer(cfg = readHanamiCfg()) {
       body: gzBody,
       signal: AbortSignal.timeout(includeHistory ? 60000 : 30000),
     });
-    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const text = await resp.text().catch(() => "");
+    if (!resp.ok) throw new Error(text ? `HTTP ${resp.status}: ${text.slice(0, 120)}` : `HTTP ${resp.status}`);
     if (includeHistory) serverInitialSynced = true;
     if (includeFull) lastFullServerSync = Date.now();
     return { ok: true };
@@ -3970,7 +3971,7 @@ function localUsage() {
 }
 
 async function buildClashStatus() {
-  const stale = IS_SERVER && (!state.lastPoll || Date.now() - state.lastPoll > 180 * 1000);
+  const stale = IS_SERVER && (!state.lastPoll || Date.now() - state.lastPoll > 240 * 1000);
   const out = {
     online: stale ? false : state.online,
     stale,
@@ -3978,7 +3979,7 @@ async function buildClashStatus() {
     localOnly: IS_SERVER,
     version: state.version,
     lastError: stale
-      ? (state.lastPoll ? "本地客户端离线（超过 3 分钟未同步）" : "等待本地客户端同步")
+      ? (state.lastPoll ? "本地客户端离线（超过 4 分钟未同步）" : "等待本地客户端同步")
       : state.lastError,
     pipe: IS_SERVER ? null : pipeName,
     tun: null,
